@@ -1,6 +1,8 @@
 # Spec 0001: Agent router
 
-Status: agreed with Thomas on 2026-12-13, including the six follow-up questions. Ready for build.
+Status: agreed with Thomas on 2026-12-13, including the six follow-up questions. Building.
+
+Progress (2026-12-13): steps 1 and 2 done. Step 3: `route run` (#11) and the lead skill plugin (#12) merged; the check feature (#13: `route outcome` and `route override`) is routed and waits for the nixos-config #23 deploy (Claude workers) and an agy sign-in (Gemini reviewer). Step 4: Entire on agent-router and `route push` merged (#16); `route outcome` comes with the step 3 check. Step 6 waits on Thomas's packaging choice (#10) and a deploy from the host, which this VM cannot reach.
 
 ## Why
 
