@@ -177,6 +177,9 @@ type RunRecord struct {
 	// it reported none.
 	SessionID string `json:"session_id"`
 	RunFile   string `json:"run_file"`
+	// Denied names the tool calls the CLI refused the worker, such as
+	// "Bash: git status". A review with any fails; a build only warns.
+	Denied []string `json:"denied,omitempty"`
 }
 
 // AppendRun appends a run record to the log.
