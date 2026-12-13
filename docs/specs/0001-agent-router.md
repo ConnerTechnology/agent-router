@@ -46,7 +46,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 ### Pieces
 
 - This repo, `ConnerTechnology/agent-router`, private, holds:
-  - `route`, a Go command. `route decide` takes a part's short description, asks Jev, applies the routing file and its fallback, prints the builder and reviewers, and appends the decision to the log. `route run` starts the decision's builder or one of its reviewers in a worktree (see "Worker runs"). `route eval` checks Jev's answers against the answer key (see "Checking the questions"). Other subcommands will record outcomes and compute the outcome eval for the retro.
+  - `route`, a Go command. `route decide` takes a part's short description, asks Jev, applies the routing file and its fallback, prints the builder and reviewers, and appends the decision to the log. `route run` starts the decision's builder or one of its reviewers in a worktree (see "Worker runs"). `route eval` checks Jev's answers against the answer key (see "Checking the questions"). `route push` sends the project's decision log to its Entire checkpoint repo (see "Records"). Other subcommands will record outcomes and compute the outcome eval for the retro.
   - The global routing file, edited by hand.
   - A skill for the lead (`plugin/skills/lead/SKILL.md`): how to split work, call `route`, dispatch each part, send it for review, record the outcome, track progress in GitHub, and release. It ships as the Claude Code plugin `agent-router`, from the marketplace at the repo root (`.claude-plugin/marketplace.json`).
   - A retro skill: runs the eval, reads Entire transcripts of failed parts, and recommends a change to the routing file or none.
@@ -116,7 +116,16 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 ### Records
 
 - Entire records the transcripts of all three families (`claude-code`, `codex` and `antigravity` agents). Each log entry points to its Entire session. Transcripts explain a retro's recommendation. They never feed tuning directly.
-- The decision log is one file per project on the VM. After each part it is pushed to that project's private Entire checkpoint repo, on its own branch. ctdev's goes to `ctdev-entire`. Each client repo gets its own private checkpoint destination, so client data stays with that client.
+- The decision log is one file per project on the VM. After each part it is pushed to that project's private Entire checkpoint repo, on its own branch. ctdev's goes to `ctdev-entire`, agent-router's to `agent-router-entire`. Each client repo gets its own private checkpoint destination, so client data stays with that client.
+- Setting up a project, once:
+  - `entire enable --agent <agent> --checkpoint-remote github:<owner>/<repo>-entire --absolute-git-hook-path --telemetry=false`, once each for `claude-code`, `codex` and `antigravity`, after creating the private checkpoint repo. Commit what it adds: `.entire/settings.json`, `.entire/.gitignore`, `.claude/settings.json`, `.codex/hooks.json` and `.agents/hooks.json`. agent-router was set up this way on 2026-12-13.
+  - The main checkout must have `.codex/hooks.json`, so merge the setup before routing Codex work. Codex reads hooks from the repo's main checkout, not from the worktree it runs in. Tested 2026-12-13 (Codex 0.177.4, Entire 0.14.0): with the file only in the worktree, Entire never saw the Codex session; with it also in the main checkout, it did. `entire doctor` reports this as "Codex hooks: NOT ACTIVE IN THIS WORKTREE".
+  - Codex must trust the repo: `[projects."<main checkout path>"] trust_level = "trusted"` in `~/.codex/config.toml`. Worktrees inherit it. agent-router's entry was added on 2026-12-13.
+- How a run links to its transcript. The run record's `session_id` is Entire's session id for Claude and Codex. When the lead commits the builder's change, Entire adds an `Entire-Checkpoint: <id>` trailer and the ref `refs/entire/checkpoints/<shard>/<id>`, whose `0/metadata.json` names the session. `entire session info <session_id> --json` gives the session's `last_checkpoint_id`. Proven for Codex through `route run` on agent-router on 2026-12-13: run record session `01a270d3-…`, commit trailer `01M9RD76…`, and the same session in the checkpoint's metadata and in `entire session info`.
+- `route push --project <repo dir>` pushes the decision log, run records included and run files not, to the checkpoint repo named in `.entire/settings.json` (`strategy_options.checkpoint_remote`, provider `github`). The branch is `agent-router/log`, because `entire clean` deletes branches named `entire/...`. The branch holds one file, the log, named as on the VM. Each push is one commit on top of the last.
+  - It never forces. It fetches the branch and compares its file with the local log. If they are the same, it does nothing. If the remote copy is the start of the local log, it pushes a fast-forward. Anything else means another machine pushed or the local log was rewritten. It then pushes nothing and says how to compare the two. This machine's log is the source of truth, so a person decides.
+  - It touches no other ref. Its working copy is a bare repo under the state dir (`agent-router/push/<project>.git`), never in the project. Losing it costs one fetch.
+  - A project with no checkpoint remote, or a provider other than github, is an error.
 - The Jev API key is stored with sops-nix in nixos-config, as its PLAN.md step S4 describes. It is decrypted at boot into a file only `thomas` can read.
 
 ### Progress in GitHub
@@ -197,8 +206,9 @@ TOML. It holds every question Jev is asked, with its instructions, options and t
 
 ## Verify before relying on it
 
-- Entire's hooks fire for headless `codex exec` and `agy -p`. For Codex they fire only with `--dangerously-bypass-hook-trust`, which `route run` passes, and only in a repo Codex already trusts.
-- A separate branch in an Entire checkpoint repo does not disturb Entire's own storage. If it does, the log goes to a sibling private repo per project.
+- Entire's hooks fire for headless `agy -p`. agy is not signed in on the dev VM, so this is untested. Codex is proven (see "Records"): it needs `--dangerously-bypass-hook-trust`, which `route run` passes, a repo Codex trusts, and `.codex/hooks.json` in the main checkout.
+- A Claude build through `route run` links to its Entire session. Headless `claude -p` was proven to record outside `route run`, but `route run` stops Claude workers until the nixos-config plugin change is deployed.
+- A separate branch in an Entire checkpoint repo does not disturb Entire's own storage. Tests show `route push` leaves other refs alone, and Entire pushes only `refs/entire/checkpoints/*`. No Entire checkpoint has been pushed to `agent-router-entire` beside the log branch yet. GitHub made `agent-router/log` the default branch there because it was the first. If the two clash, the log goes to a sibling private repo per project.
 - `route run` detects a real usage limit for each CLI. The patterns come from the CLIs' binaries and have not been seen live.
 - A Gemini review through `route run`. agy was not signed in on the dev VM on 2026-12-13, so the agy path is tested only with a fake CLI.
 - A Claude build with pstack off end to end on the dev VM, which needs the nixos-config change above. It was tested in a mount namespace that simulates the change.
