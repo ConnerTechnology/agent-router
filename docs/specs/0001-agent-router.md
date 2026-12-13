@@ -2,7 +2,7 @@
 
 Status: agreed with Thomas on 2026-12-13, including the six follow-up questions. Building.
 
-Progress (2026-12-13): steps 1 and 2 done. Step 3: `route run` (#11) and the lead skill plugin (#12) merged; the check feature (#13: `route outcome` and `route override`) is routed and waits for the nixos-config #23 deploy (Claude workers) and an agy sign-in (Gemini reviewer). Step 4: Entire on agent-router and `route push` merged (#16); `route outcome` comes with the step 3 check. Step 6 waits on Thomas's packaging choice (#10) and a deploy from the host, which this VM cannot reach.
+Progress (2026-12-13): steps 1 to 4 done. Step 3's check was feature #13 (`route outcome`, `route override`, and a `route run` fix found on the way), built through the lead skill with Opus building and Astra and Neon reviewing; every part's PR merged and closed its sub-issue. Step 4's check: agent-router-entire holds the log on `agent-router/log` and the feature's Entire checkpoints beside it. Step 6: `route` v0.1.0 is released to the public repo ConnerTechnology/route-releases (Thomas chose a public binary over a private build), and nixos-config #24 installs it and the lead skill plugin pinned to v0.1.0; the check waits on the deploy. Step 5 is next.
 
 ## Why
 
