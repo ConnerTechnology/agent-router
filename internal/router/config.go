@@ -125,6 +125,8 @@ type KindRule struct {
 type RiskRule struct {
 	Effort    string `toml:"effort"`
 	Reviewers int    `toml:"reviewers"`
+	// Builder, when set, replaces the change kind's builder at this risk level.
+	Builder string `toml:"builder"`
 }
 
 // LoadConfig parses the global routing file and applies the project's
@@ -268,9 +270,17 @@ func (inst Config) validate() error {
 		}
 	}
 	for _, risk := range RiskLevels {
-		if rule, ok := inst.Risk[risk]; !ok || rule.Effort == "" {
+		rule, ok := inst.Risk[risk]
+		if !ok || rule.Effort == "" {
 			add("risk.%s needs effort and reviewers", risk)
 		}
+		if rule.Builder == "" {
+			continue
+		}
+		if risk != High {
+			add("risk.%s.builder: only risk.high may name a builder", risk)
+		}
+		checkModel("risk."+string(risk)+".builder", rule.Builder)
 	}
 	if len(problems) > 0 {
 		return errors.New("routing file: " + strings.Join(problems, "; "))
@@ -280,6 +290,9 @@ func (inst Config) validate() error {
 	builders := []string{inst.Fallback.Builder}
 	for _, rule := range inst.Kinds {
 		builders = append(builders, rule.Builder)
+	}
+	if builder := inst.Risk[High].Builder; builder != "" {
+		builders = append(builders, builder)
 	}
 	for _, builder := range builders {
 		for _, risk := range slices.Sorted(maps.Keys(inst.Risk)) {
