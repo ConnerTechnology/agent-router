@@ -46,13 +46,14 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 ### Pieces
 
 - This repo, `ConnerTechnology/agent-router`, private, holds:
-  - `route`, a Go command. `route decide` takes a part's short description, asks Jev, applies the routing file and its fallback, prints the builder and reviewers, and appends the decision to the log. `route eval` checks Jev's answers against the answer key (see "Checking the questions"). Other subcommands will record outcomes and compute the outcome eval for the retro.
+  - `route`, a Go command. `route decide` takes a part's short description, asks Jev, applies the routing file and its fallback, prints the builder and reviewers, and appends the decision to the log. `route run` starts the decision's builder or one of its reviewers in a worktree (see "Worker runs"). `route eval` checks Jev's answers against the answer key (see "Checking the questions"). Other subcommands will record outcomes and compute the outcome eval for the retro.
   - The global routing file, edited by hand.
   - A skill for the lead: how to split work, call `route`, dispatch each part, send it for review, record the outcome, track progress in GitHub, and release.
   - A retro skill: runs the eval, reads Entire transcripts of failed parts, and recommends a change to the routing file or none.
 - nixos-config installs `route` and both skills on ct-conner-technology-dev, pinned to a release, like the other tools.
 - pstack is not changed. It is a third-party plugin, and this sits beside it.
-- pstack is for Thomas and the lead only. Routed workers (builders, reviewers and shadow builders) run without it, so pstack does not shape the work between the lead and the routed agents (Thomas, 2026-12-13). pstack is not installed in Codex or agy, which are used only as routed workers (removed 2026-12-13; a headless run of each then listed no pstack skills). Claude keeps pstack for the lead, so each Claude worker run turns it off: `PSTACK_SESSION_HOOK=off` removes pstack's session-start instruction (checked), and pstack's skills and agents must also be hidden, because a skill like typescript-best-practices triggers on its own. How to hide them for a Claude worker is settled and tested in build step 3.
+- pstack is for Thomas and the lead only. Routed workers (builders, reviewers and shadow builders) run without it, so pstack does not shape the work between the lead and the routed agents (Thomas, 2026-12-13). pstack is not installed in Codex or agy, which are used only as routed workers (removed 2026-12-13; a headless run of each then listed no pstack skills). Claude keeps pstack for the lead, so each Claude worker run turns it off. pstack's skills and agents must be hidden as well as its session-start instruction, because a skill like typescript-best-practices triggers on its own.
+- How a Claude worker runs without pstack (tested 2026-12-13, Claude Code 2.1.346). Today a managed settings file in nixos-config turns pstack on for every session, and managed settings win over everything else: no flag, environment variable or `--settings` value turns a plugin off for one session (Claude Code docs: settings, plugins/loading, plugins/org). `--safe-mode`, `--bare` and `--restricted` hide it but also drop the project's hooks, CLAUDE.md or the claude.ai login. So the fix is in nixos-config: managed settings stop turning pstack on, and Thomas's user settings turn it on instead. A worker run then passes `--settings '{"enabledPlugins":{"pstack@pstack-claude":false}}'`, which wins over user settings, and `PSTACK_SESSION_HOOK=off`. Tested with copies of both files mounted in place: the lead's session listed pstack's 45 skills, 4 agents and its session-start hook; the worker's listed none of them, and the project's own hook still ran. Until that change lands, `route run` stops any Claude worker whose session loads pstack, before the model does any work.
 
 ### Routing
 
@@ -131,8 +132,8 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 1. Thomas and the lead agree on X. The lead opens the parent issue.
 2. The lead splits X into parts, each small enough to build and check on its own, in build order.
 3. For each part, the lead runs `route decide` with the part's short description. `route` asks Jev, applies the routing file, and prints a decision. The lead opens the sub-issue from it.
-4. The lead dispatches the builder, with pstack turned off as described under "Pieces", in a fresh worktree on a new branch: a Claude subagent for Claude models, `codex exec -m <model>` for ChatGPT, `agy -p --model <model>` for Gemini. A shadow part also gets a second builder in its own worktree.
-5. The project's checks run on the diff. Reviewers read the diff and the evidence. Fix rounds go back to the builder.
+4. The lead makes a fresh worktree on a new branch and runs `route run --role build` there with the builder's prompt. `route run` starts the builder headlessly, with `claude -p` (pstack turned off, as described under "Pieces"), `codex exec` or `agy -p`. The builder leaves its change uncommitted; the lead commits it. A shadow part also gets a second builder in its own worktree.
+5. The project's checks run on the diff. The lead runs `route run --role review --reviewer <model>` for each reviewer, which reads the diff and the evidence and prints its findings. Fix rounds go back to the builder.
 6. The lead reviews the diff itself, merges, and runs `route outcome`. The PR closes the sub-issue.
 7. When all parts are merged: development build, Thomas tests, "ship it," production release, report.
 
@@ -179,15 +180,28 @@ One JSON line per part, appended by `route decide` and completed by `route outco
 
 `jev` holds every answer Jev gave, and the model version that answered. `kind_confidence` is logged for the retro and never used for routing. `fallback` names why the builder differs from the table: `no_kind_fits`, `kind_unsure`, `jev_error`, `high_risk` (the part is high risk, so Opus builds it), `usage_limit`, or null. `risk_fallback` is `jev_error` when the risk did not come from Jev's answers, and null otherwise. `override` holds the lead's pick and reason when it overrode the route, with `builder` still the router's pick.
 
+### Worker runs
+
+`route run --id <decision id> --role build|review [--reviewer <model>] --dir <worktree> --prompt-file <file>`
+
+- It reads the decision from the project's log by id, so only the router's picks run: the builder (or the lead's override of it) for `build`, and one of the decision's reviewers for `review`. An unknown id or a reviewer the decision does not name is refused before anything starts.
+- The routing file maps each model's family to its CLI and the exact arguments for each role, with the model, the decision's effort, the worktree and the prompt filled in. Only the global routing file sets these: a project override, which lives in the repo the workers edit, may not.
+- Permissions. A Claude builder edits files and runs commands inside Claude Code's sandbox, which can write only the worktree and cannot be bypassed. A Codex builder runs in Codex's `workspace-write` sandbox. Neither can write the git directory (Codex keeps `.git` read-only on purpose), so builders leave their change uncommitted and the lead commits it after review. Entire's git hooks run on that commit. Reviewers are read-only: Claude gets read tools and `git diff`, `log`, `show` and `status`; Codex runs in its `read-only` sandbox; agy runs in plan mode, which refuses edits, with `--sandbox`. No run asks for permission.
+- Output. It prints the worker's final message, writes the CLI's full output to a run file beside the log (`runs/<project>/<id>-<role>-<model>-<time>.log`), and appends a run record to the log: the decision id, role, model, effort, worktree, start and end time, status, the CLI's exit code, the session id (Claude's `session_id`, Codex's `thread_id`, agy's `conversation_id`; for Claude and Codex this is Entire's session id) and the run file. Run records have `"record": "run"` and no `id`, so they never take a decision's id.
+- Exit codes. 0 when the worker finished, 1 when it failed, 3 when the account is at its usage limit (status `usage_limit`: the lead re-routes to the Claude model for the same change kind), 4 when a Claude worker loaded pstack (`forbidden_plugin`), 5 when the CLI is not signed in (`auth_failed`).
+- Usage limits are recognized from each CLI's own error text, kept as a pattern in the routing file: Claude's `rate_limit_event` with status `rejected`, or "You've hit your limit"; Codex's "You've hit your usage limit" or "Usage limit reached"; agy's "You've reached your quota limit", "You have exhausted your quota on this model" or `RESOURCE_EXHAUSTED`. These strings come from the CLIs' binaries. No usage limit has been seen live yet.
+
 ### Routing file
 
 TOML. It holds every question Jev is asked, with its instructions, options and true and false criteria; the thresholds that read the answers; the builder per kind; the fallback model; the builder for high-risk parts; the reviewer rules; and the shadow-run rate. Loading it rejects unknown keys, a hazard the code does not know, a missing criterion, and a question that does not name `part.description`. A project override uses the same keys in a file at its repo root. A retro's recommended change is a PR to this file, so Thomas's approval is the merge.
 
 ## Verify before relying on it
 
-- Entire's hooks fire for headless `codex exec` and `agy -p`.
+- Entire's hooks fire for headless `codex exec` and `agy -p`. For Codex they fire only with `--dangerously-bypass-hook-trust`, which `route run` passes, and only in a repo Codex already trusts.
 - A separate branch in an Entire checkpoint repo does not disturb Entire's own storage. If it does, the log goes to a sibling private repo per project.
-- `codex exec` and `agy -p` report a usage-limit error in a form `route` can detect.
+- `route run` detects a real usage limit for each CLI. The patterns come from the CLIs' binaries and have not been seen live.
+- A Gemini review through `route run`. agy was not signed in on the dev VM on 2026-12-13, so the agy path is tested only with a fake CLI.
+- A Claude build with pstack off end to end on the dev VM, which needs the nixos-config change above. It was tested in a mount namespace that simulates the change.
 - Jev returns the documented shape for these questions, at the latency the docs claim, with the key from sops-nix.
 
 ## Build order
@@ -196,7 +210,7 @@ Each step ends in a check on real work.
 
 1. sops-nix on the dev VM with the Jev key. Check: the key file exists at boot, readable only by `thomas`.
 2. `route decide` with the routing file and the log. Check: ten real part descriptions from past Star Railroad and ctdev work get sensible decisions, and the log holds them.
-3. The lead skill dispatching to all three families, on one small real feature, with GitHub issues. Check: each part's PR merges and closes its sub-issue.
+3. `route run`, then the lead skill dispatching to all three families, on one small real feature, with GitHub issues. Claude workers need the nixos-config pstack change (see "Pieces") before this check, and agy must be signed in. Check: each part's PR merges and closes its sub-issue.
 4. `route outcome`, Entire across the three agents, and the log push. Check: one feature's log and transcripts land in its private checkpoint repo.
 5. Shadow runs, `route eval` and the retro skill. Check: the retro produces a report and a recommendation from the data so far.
 6. Package everything in nixos-config, pinned to a release.
