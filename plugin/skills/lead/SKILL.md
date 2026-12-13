@@ -116,13 +116,13 @@ gh pr merge <pr> --squash --delete-branch
 git -C <repo> worktree remove .worktrees/<branch>
 git -C <repo> branch -D <branch>
 git -C <repo> pull
-route outcome --id <id> --checks-passed <true|false> --fix-rounds <n> [--redone-by <model>]
+route outcome --project <repo> --id <id> --checks-passed <true|false> --fix-rounds <n> [--redone-by <model>]
 route push --project <repo>
 ```
 
 `--checks-passed` is whether the checks passed on the builder's first diff, before any fix round. `route push` sends the decision log to the project's checkpoint repo.
 
-If a merged part later needs rework, record it: `route outcome --id <id> --rework-after-merge true`.
+If a merged part later needs rework, record it: `route outcome --project <repo> --id <id> --rework-after-merge true`.
 
 ## 8. Progress
 

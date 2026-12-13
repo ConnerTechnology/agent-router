@@ -48,7 +48,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 ### Pieces
 
 - This repo, `ConnerTechnology/agent-router`, private, holds:
-  - `route`, a Go command. `route decide` takes a part's short description, asks Jev, applies the routing file and its fallback, prints the builder and reviewers, and appends the decision to the log. `route run` starts the decision's builder or one of its reviewers in a worktree (see "Worker runs"). `route eval` checks Jev's answers against the answer key (see "Checking the questions"). `route push` sends the project's decision log to its Entire checkpoint repo (see "Records"). Other subcommands will record outcomes and compute the outcome eval for the retro.
+  - `route`, a Go command. `route decide` takes a part's short description, asks Jev, applies the routing file and its fallback, prints the builder and reviewers, and appends the decision to the log. `route run` starts the decision's builder or one of its reviewers in a worktree (see "Worker runs"). `route eval` checks Jev's answers against the answer key (see "Checking the questions"). `route push` sends the project's decision log to its Entire checkpoint repo (see "Records"). `route outcome` records how a merged part turned out (see "Outcomes"). Other subcommands will compute the outcome eval for the retro.
   - The global routing file, edited by hand.
   - A skill for the lead (`plugin/skills/lead/SKILL.md`): how to split work, call `route`, dispatch each part, send it for review, record the outcome, track progress in GitHub, and release. It ships as the Claude Code plugin `agent-router`, from the marketplace at the repo root (`.claude-plugin/marketplace.json`).
   - A retro skill: runs the eval, reads Entire transcripts of failed parts, and recommends a change to the routing file or none.
@@ -108,7 +108,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 
 ### Outcomes and eval
 
-- Per part, the log records: whether the project's checks passed on the builder's diff, the number of fix rounds before the lead accepted it (0, 1, 2 or more), whether it was redone by another model, and later, whether it needed rework after merge.
+- Per part, the log records: whether the project's checks passed on the builder's diff, the number of fix rounds before the lead accepted it (0, 1, 2 or more), whether it was redone by another model, and later, whether it needed rework after merge. `route outcome` records them (see "Outcomes").
 - Success: checks pass and zero fix rounds.
 - Shadow runs: on 1 in 5 parts, chosen by a fixed rule so the same log always gives the same selection, a second model builds the same part in a separate worktree. Its result is graded and never merged. Shadow runs fill in a replay matrix: which models succeed on which kinds of part.
 - The shadow builder is the model from another family with the fewest shadow results for that change kind, at the same effort as the real builder. If its account is at its usage limit, the next least-tested model runs it. Jev does not pick shadows: the check has to be independent of the router it checks.
@@ -150,7 +150,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 
 ### Decision record
 
-One JSON line per part, appended by `route decide` and completed by `route outcome`:
+One JSON line per part, appended by `route decide` and never rewritten. Reading a decision folds in the lines appended for it later (see "Outcomes"), so the record a reader sees looks like this:
 
 ```json
 {
@@ -202,6 +202,17 @@ One JSON line per part, appended by `route decide` and completed by `route outco
 - Failed runs. A run fails when the CLI exits nonzero or reports an error. It also fails when the worker gives no final reply, or only blank space, for any family; a Codex message marked as commentary is a progress note and does not count as the reply. A review fails when the CLI refused the reviewer any tool call, even though the CLI still says the run succeeded: Claude lists these in its result's `permission_denials`, Codex marks the command `declined`, and agy lists `denied_actions`. A build with refused tool calls does not fail, since the builder may have worked around them: route prints a warning on stderr and keeps them in the run record. A review also fails when the reviewer changed the worktree (see "Permissions"). The error, and a last line route adds to the run file, say why: no final reply, the refused tool calls by name, or what changed in the worktree. That reason comes first, so it is kept when the CLI's own error runs to several lines.
 - Exit codes. 0 when the worker finished, 1 when it failed, 3 when the account is at its usage limit (status `usage_limit`: the lead re-routes to the Claude model for the same change kind), 4 when a Claude worker loaded pstack (`forbidden_plugin`), 5 when the CLI is not signed in (`auth_failed`).
 - Usage limits are recognized from each CLI's own error text, kept as a pattern in the routing file: Claude's `rate_limit_event` with status `rejected`, or "You've hit your limit"; Codex's "You've hit your usage limit" or "Usage limit reached"; agy's "You've reached your quota limit", "You have exhausted your quota on this model" or `RESOURCE_EXHAUSTED`. These strings come from the CLIs' binaries. No usage limit has been seen live yet.
+
+### Outcomes
+
+`route outcome --project <repo dir> --id <decision id> --checks-passed <true|false> --fix-rounds <n> [--redone-by <model>] [--rework-after-merge <true|false>]`
+
+- The lead runs it after merging a part. It finds the log from the project's origin remote, as `route decide` does.
+- The log stays append-only. `route outcome` never changes the decision line. It appends an outcome line, `{"record": "outcome", "decision": "<id>", ...the fields given..., "recorded_at": "<time>"}`, with only the fields given on the command line. Like run records, outcome lines have no `id`, so they never take a decision's id.
+- It can run again for the same decision. Each run appends another line, and the later line wins for each field it sets. A field it does not set keeps its earlier value. So weeks after the merge the lead can record `--rework-after-merge true` alone, without repeating the rest. A field cannot be set back to null.
+- It refuses, and appends nothing, for an unknown decision id, a negative number of fix rounds, a `--redone-by` model the routing file does not name, and a first outcome that lacks either `--checks-passed` or `--fix-rounds`. The log stays locked from reading the decision to appending the line, so two first outcomes cannot both pass.
+- Reading a decision, as `route run` and `route outcome` do, folds the later lines into it. `outcome` starts from the decision line's (all null) and takes each of the decision's outcome lines in log order. `entire_sessions` gains the session id of each of the decision's run records, in run order, each once, skipping runs that reported none.
+- It prints the folded decision as indented JSON, as `route decide` does.
 
 ### Routing file
 
