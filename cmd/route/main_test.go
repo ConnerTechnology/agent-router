@@ -262,7 +262,7 @@ func check(t *testing.T, label string, record map[string]any, w want) {
 var (
 	lowSonnet    = want{builder: "claude-sonnet-5-5", effort: "medium", risk: "low", reviewers: nil}
 	mediumSonnet = want{builder: "claude-sonnet-5-5", effort: "medium", risk: "medium", reviewers: []string{"gpt-6.3-astra"}}
-	highSonnet   = want{builder: "claude-sonnet-5-5", effort: "high", risk: "high", reviewers: []string{"gpt-6.3-astra", "gemini-4-neon-high"}}
+	highOpus     = want{builder: "claude-opus-5-5", effort: "high", risk: "high", reviewers: []string{"gpt-6.3-astra", "gemini-4-neon-high"}, fallback: "high_risk"}
 )
 
 func TestChangeKindPicksTheBuilderFromTheSpecTable(t *testing.T) {
@@ -304,6 +304,47 @@ func TestChangeKindTruthTable(t *testing.T) {
 	}
 }
 
+// A high-risk part is built by Opus whatever its change kind, with reviewers
+// picked against Opus. The log keeps the kind Jev read.
+func TestHighRiskIsAlwaysBuiltByOpus(t *testing.T) {
+	e := newEnv(t)
+	for kind, fallback := range map[string]any{
+		"additive":      "high_risk",
+		"refactor":      "high_risk",
+		"behavior_one":  "high_risk",
+		"behavior_many": nil,
+	} {
+		e.jev.clearAnswer(kind)
+		e.jev.nouls["stored_data"] = 0.9
+		record := e.mustDecide(t, "a part")
+		check(t, kind, record, want{
+			builder: "claude-opus-5-5", effort: "high", risk: "high",
+			reviewers: []string{"gpt-6.3-astra", "gemini-4-neon-high"}, fallback: fallback,
+		})
+		if got := record["jev"].(map[string]any)["kind"]; got != kind {
+			t.Errorf("%s: jev.kind = %v, want the kind Jev read", kind, got)
+		}
+	}
+
+	sol := func(risk string, reviewers ...string) want {
+		return want{builder: "gpt-6.2-sol", effort: "medium", risk: risk, reviewers: reviewers}
+	}
+	e.jev.clearAnswer("refactor")
+	check(t, "refactor, low", e.mustDecide(t, "a part"), sol("low"))
+	e.jev.nouls["stored_data"] = 0.5
+	check(t, "refactor, medium", e.mustDecide(t, "a part"), sol("medium", "claude-opus-5-5"))
+}
+
+func TestHighRiskKeepsAnEarlierFallbackReason(t *testing.T) {
+	e := newEnv(t)
+	e.jev.clearAnswer("refactor")
+	e.jev.kindP, e.jev.nouls["security"] = 0.4, 0.9
+	check(t, "kind unsure, high risk", e.mustDecide(t, "a part"), want{
+		builder: "claude-opus-5-5", effort: "high", risk: "high",
+		reviewers: []string{"gpt-6.3-astra", "gemini-4-neon-high"}, fallback: "kind_unsure",
+	})
+}
+
 func TestFallbackBuilderStillGetsTheRiskLevelsReviewers(t *testing.T) {
 	e := newEnv(t)
 	e.jev.nouls = map[string]float64{"fits": 0.1, "security": 0.9}
@@ -326,12 +367,12 @@ func TestRiskTruthTable(t *testing.T) {
 		{map[string]float64{"existing_behavior": 0.29, "stored_data": 0.29}, lowSonnet},
 		{map[string]float64{"existing_behavior": 0.3}, mediumSonnet},
 		{map[string]float64{"existing_behavior": 0.99}, mediumSonnet},
-		{map[string]float64{"security": 0.5, "hard_to_undo": 0.8}, highSonnet},
-		{map[string]float64{"existing_behavior": 0.99, "shared_interface": 0.7}, highSonnet},
+		{map[string]float64{"security": 0.5, "hard_to_undo": 0.8}, highOpus},
+		{map[string]float64{"existing_behavior": 0.99, "shared_interface": 0.7}, highOpus},
 	}
 	for _, hazard := range hazardIDs {
 		rows = append(rows,
-			row{map[string]float64{hazard: 0.7}, highSonnet},
+			row{map[string]float64{hazard: 0.7}, highOpus},
 			row{map[string]float64{hazard: 0.69}, mediumSonnet},
 			row{map[string]float64{hazard: 0.3}, mediumSonnet},
 			row{map[string]float64{hazard: 0.29}, lowSonnet},
@@ -539,7 +580,7 @@ func TestProjectOverrideChangesOnlyWhatItSets(t *testing.T) {
 	e.jev.nouls["existing_behavior"] = 0.5
 	record := e.mustDecide(t, "a part")
 	check(t, "override", record, want{builder: "gpt-6.3-astra", effort: "medium", risk: "medium", reviewers: []string{"claude-opus-5-5"}})
-	if !strings.HasPrefix(record["routing_file"].(string), "global@v0.2.0+project@") {
+	if !strings.HasPrefix(record["routing_file"].(string), "global@v0.3.0+project@") {
 		t.Errorf("routing_file = %v, want it to name the project override", record["routing_file"])
 	}
 	req, _ := e.jev.lastRequest(t)
@@ -565,6 +606,8 @@ func TestRoutingFileRejectsBadQuestions(t *testing.T) {
 		"unknown hazard":            {"[questions.hazards.security]", "[questions.hazards.money]\ninstructions = \"Is `part.description` about money?\"\ntrue = \"yes\"\nfalse = \"no\"\n\n[questions.hazards.security]"},
 		"missing false criterion":   {"false = \"Reverting the commit", "untrue = \"Reverting the commit"},
 		"thresholds out of order":   {"no = 0.3", "no = 0.8"},
+		"unknown risk builder":      {"reviewers = 2\nbuilder = \"claude-opus-5-5\"", "reviewers = 2\nbuilder = \"claude-opus-9\""},
+		"builder below high risk":   {"reviewers = 1\n", "reviewers = 1\nbuilder = \"claude-opus-5-5\"\n"},
 	} {
 		e := newEnv(t)
 		e.editRouting(t, edit[0], edit[1])

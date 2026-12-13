@@ -63,6 +63,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
   - **Existing behavior** (Noul): the part changes what something that already exists does for its users.
 - Jev answers; code decides. A Noul at 0.7 or more reads yes, under 0.3 reads no, and between is unsettled. These are TypeSafe's starting thresholds.
 - Builder: the change kind's builder, only when "a kind fits" is a yes and the chosen kind's probability is at least 0.6. Otherwise the fallback, with the reason in the log: `no_kind_fits` (a no), `kind_unsure` (unsettled, or the kind under 0.6), or `jev_error`. Confidence is not used: for a Choice it is a rescaling of the top probability.
+- A high-risk part is always built by Claude Opus 5.5, whatever its change kind. The routing file sets this as `builder` under `[risk.high]`. When it replaces the kind's builder, the log's `fallback` is `high_risk`. A part that already fell back keeps its own reason, and its builder is Opus either way. The log keeps Jev's change kind, so the retro still sees what Jev read. Reviewers are picked against Opus. Thomas decided this on 2026-12-13: Jev sometimes reads a part that changes behavior in several places as an addition or a refactor and sends it to a cheaper builder, and for a high-risk part that is the costly mistake.
 - Risk, with every combination covered:
 
   | Hazards | Existing behavior | Risk |
@@ -84,6 +85,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
   | Changes behavior in one place | `gpt-6.3-astra` |
   | Changes behavior in several places | Claude Opus 5.5 |
   | Fallback (no kind fits, kind unsure, or Jev failed) | Claude Opus 5.5 |
+  | Any kind at high risk | Claude Opus 5.5 |
 
   Sol builds refactors because the project's tests grade a refactor well, which makes it the safe place to try another family. Sonnet is the alternative there.
 - Reviewers come from a family other than the builder's. Low risk: none. Medium: one, the strongest model of another family. High: two, one from each other family.
@@ -175,11 +177,11 @@ One JSON line per part, appended by `route decide` and completed by `route outco
 }
 ```
 
-`jev` holds every answer Jev gave, and the model version that answered. `kind_confidence` is logged for the retro and never used for routing. `fallback` names why the builder differs from the table: `no_kind_fits`, `kind_unsure`, `jev_error`, `usage_limit`, or null. `risk_fallback` is `jev_error` when the risk did not come from Jev's answers, and null otherwise. `override` holds the lead's pick and reason when it overrode the route, with `builder` still the router's pick.
+`jev` holds every answer Jev gave, and the model version that answered. `kind_confidence` is logged for the retro and never used for routing. `fallback` names why the builder differs from the table: `no_kind_fits`, `kind_unsure`, `jev_error`, `high_risk` (the part is high risk, so Opus builds it), `usage_limit`, or null. `risk_fallback` is `jev_error` when the risk did not come from Jev's answers, and null otherwise. `override` holds the lead's pick and reason when it overrode the route, with `builder` still the router's pick.
 
 ### Routing file
 
-TOML. It holds every question Jev is asked, with its instructions, options and true and false criteria; the thresholds that read the answers; the builder per kind; the fallback model; the reviewer rules; and the shadow-run rate. Loading it rejects unknown keys, a hazard the code does not know, a missing criterion, and a question that does not name `part.description`. A project override uses the same keys in a file at its repo root. A retro's recommended change is a PR to this file, so Thomas's approval is the merge.
+TOML. It holds every question Jev is asked, with its instructions, options and true and false criteria; the thresholds that read the answers; the builder per kind; the fallback model; the builder for high-risk parts; the reviewer rules; and the shadow-run rate. Loading it rejects unknown keys, a hazard the code does not know, a missing criterion, and a question that does not name `part.description`. A project override uses the same keys in a file at its repo root. A retro's recommended change is a PR to this file, so Thomas's approval is the merge.
 
 ## Verify before relying on it
 

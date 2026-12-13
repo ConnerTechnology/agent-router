@@ -8,7 +8,7 @@
 # builders or model names. Never put a model name in any text Jev reads.
 
 # Recorded in each decision as "global@v<version>". Bump it with every change.
-version = "0.2.0"
+version = "0.3.0"
 
 # One part in shadow_rate gets a shadow build (build step 5).
 shadow_rate = 5
@@ -110,6 +110,10 @@ reviewers = 0
 effort = "medium"
 reviewers = 1
 
+# A high-risk part is always built by Opus, whatever its change kind: reading a
+# behavior_many part as additive or refactor costs most here (Thomas,
+# 2026-12-13). The decision records fallback high_risk and keeps Jev's kind.
 [risk.high]
 effort = "high"
 reviewers = 2
+builder = "claude-opus-5-5"
