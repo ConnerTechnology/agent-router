@@ -88,24 +88,27 @@ effort = "high"
 # How `route run` starts each family's CLI, read from the global routing file
 # only: a project override cannot change what runs on this machine. `build` and
 # `review` are the arguments after `command`. Placeholders: {model}, {effort},
-# {dir} (the worktree), {git_dir} (the repository's shared git directory, so a
-# builder can commit) and {prompt} (the prompt file's text). A family with no
-# `build` only reviews. `usage_limit` is a regular expression for the CLI's
-# usage-limit error; a match exits with route's usage-limit code.
+# {dir} (the worktree) and {prompt} (the prompt file's text). A family with no
+# `build` only reviews. Builders cannot write the git directory, so they leave
+# their change uncommitted and the lead commits it after review.
+#
+# `usage_limit` matches the CLI's usage-limit error and `auth_error` its
+# not-signed-in error; each exits with its own code (see `route run`).
 #
 # Claude: pstack is turned off for workers. Until nixos-config stops
 # force-enabling it in managed settings, the `enabledPlugins` line has no
 # effect, so `forbid_plugins` makes route stop a run whose session loads it.
 # Builders edit and run commands inside Claude's sandbox, which can write only
-# the worktree and the git directory. Reviewers get read tools and git reads.
+# the worktree, with no way out of it. Reviewers get read tools and git reads.
 [clis.claude]
 command = "claude"
 env = { PSTACK_SESSION_HOOK = "off" }
 forbid_plugins = ["pstack"]
 usage_limit = "(?i)hit your (usage )?limit|usage limit reached"
+auth_error = "(?i)not logged in|please run /login"
 build = ["-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose",
-  "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--add-dir", "{git_dir}",
-  "--settings", '{"enabledPlugins":{"pstack@pstack-claude":false},"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false,"filesystem":{"allowWrite":["{git_dir}"]}}}',
+  "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--allowedTools", "Bash",
+  "--settings", '{"enabledPlugins":{"pstack@pstack-claude":false},"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}',
   "--", "{prompt}"]
 review = ["-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose",
   "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Read,Grep,Glob,Bash",
@@ -113,22 +116,27 @@ review = ["-p", "--model", "{model}", "--effort", "{effort}", "--output-format",
   "--settings", '{"enabledPlugins":{"pstack@pstack-claude":false}}',
   "--", "{prompt}"]
 
-# Codex: the sandbox is the permission. A builder writes the worktree and the git
-# directory; a reviewer reads only. approval_policy never runs with no prompts.
+# Codex: the sandbox is the permission. A builder writes the worktree (Codex
+# keeps .git read-only); a reviewer reads only. approval_policy never runs with
+# no prompts. Entire's hooks fire only with --dangerously-bypass-hook-trust and
+# only in a repo Codex already trusts; route does not change that trust.
 [clis.openai]
 command = "codex"
 usage_limit = "(?i)usage limit"
+auth_error = "(?i)not logged in|access token could not be refreshed"
 build = ["exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-c", "approval_policy=never",
-  "-s", "workspace-write", "--add-dir", "{git_dir}", "-C", "{dir}", "--json", "--", "{prompt}"]
+  "-s", "workspace-write", "--dangerously-bypass-hook-trust", "-C", "{dir}", "--json", "--", "{prompt}"]
 review = ["exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-c", "approval_policy=never",
-  "-s", "read-only", "-C", "{dir}", "--json", "--", "{prompt}"]
+  "-s", "read-only", "--dangerously-bypass-hook-trust", "-C", "{dir}", "--json", "--", "{prompt}"]
 
 # agy: Gemini only reviews in version 1. The model name carries the effort.
-# Plan mode refuses edits; --sandbox restricts its terminal.
+# Plan mode refuses edits; --sandbox restricts its terminal. --add-dir names
+# the worktree as the workspace, as Entire expects.
 [clis.google]
 command = "agy"
 usage_limit = "(?i)quota limit|exhausted your quota|RESOURCE_EXHAUSTED|usage limit reached"
-review = ["-p", "{prompt}", "--model", "{model}", "--mode", "plan", "--sandbox", "--output-format", "json"]
+auth_error = "(?i)authentication (failed|required)|please sign in"
+review = ["-p", "{prompt}", "--model", "{model}", "--add-dir", "{dir}", "--mode", "plan", "--sandbox", "--output-format", "json"]
 
 # The change kinds, in the order Jev sees them. Jev reads each name and criteria.
 [kinds.additive]

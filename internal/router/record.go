@@ -136,6 +136,8 @@ const (
 	// RunUsageLimit: the model's account is at its usage limit. The lead
 	// re-routes to the Claude model for the same change kind.
 	RunUsageLimit RunStatus = "usage_limit"
+	// RunAuthFailed: the CLI is not signed in. Someone has to sign it in.
+	RunAuthFailed RunStatus = "auth_failed"
 	// RunForbiddenPlugin: the worker's session loaded a plugin workers must
 	// not have, such as pstack, and route stopped it.
 	RunForbiddenPlugin RunStatus = "forbidden_plugin"

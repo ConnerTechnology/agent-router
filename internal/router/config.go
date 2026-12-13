@@ -139,8 +139,10 @@ type CLI struct {
 	Env     map[string]string `toml:"env"`
 	Build   []string          `toml:"build"`
 	Review  []string          `toml:"review"`
-	// UsageLimit matches the CLI's usage-limit error.
+	// UsageLimit matches the CLI's usage-limit error, AuthError its
+	// not-signed-in error.
 	UsageLimit string `toml:"usage_limit"`
+	AuthError  string `toml:"auth_error"`
 	// ForbidPlugins names plugins a worker session must not load. Only the
 	// Claude CLI reports its plugins.
 	ForbidPlugins []string `toml:"forbid_plugins"`
@@ -284,8 +286,10 @@ func (inst Config) validate() error {
 				add("clis.%s.%s must pass {prompt}", family, role)
 			}
 		}
-		if _, err := regexp.Compile(cli.UsageLimit); err != nil || cli.UsageLimit == "" {
-			add("clis.%s.usage_limit must be a regular expression", family)
+		for key, pattern := range map[string]string{"usage_limit": cli.UsageLimit, "auth_error": cli.AuthError} {
+			if _, err := regexp.Compile(pattern); err != nil || pattern == "" {
+				add("clis.%s.%s must be a regular expression", family, key)
+			}
 		}
 		if len(cli.ForbidPlugins) > 0 && family != Claude {
 			add("clis.%s.forbid_plugins: only the claude CLI reports its plugins", family)

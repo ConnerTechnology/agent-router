@@ -25,6 +25,7 @@ import (
 const (
 	ExitUsageLimit      = 3
 	ExitForbiddenPlugin = 4
+	ExitAuthFailed      = 5
 )
 
 // exitError carries an exit code other than 1 out of run.
@@ -102,21 +103,20 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(template) == 0 {
 		return fmt.Errorf("%s cannot %s: clis.%s has no %s", model, *role, family, *role)
 	}
-	gitDir, err := exec.Command("git", "-C", worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
-	if err != nil {
-		return fmt.Errorf("%s is not a git worktree: %w", worktree, err)
-	}
 	argv := router.Placeholders{
 		Model:  model,
 		Effort: decision.Effort,
 		Dir:    worktree,
-		GitDir: strings.TrimSpace(string(gitDir)),
 		Prompt: string(prompt),
 	}.Args(template)
 
 	start := time.Now().UTC()
-	runFile := filepath.Join(filepath.Dir(logPath), "runs", strings.TrimSuffix(filepath.Base(logPath), ".jsonl"),
-		fmt.Sprintf("%s-%s-%s-%s.log", *id, *role, model, start.Format("20060102T150405")))
+	runFile, err := createRunFile(filepath.Join(filepath.Dir(logPath), "runs", strings.TrimSuffix(filepath.Base(logPath), ".jsonl"),
+		fmt.Sprintf("%s-%s-%s-%s", *id, *role, model, start.Format("20060102T150405"))))
+	if err != nil {
+		return err
+	}
+	defer runFile.Close()
 	worker, err := startWorker(ctx, cli, family, worktree, argv, runFile)
 	if err != nil {
 		return err
@@ -128,7 +128,11 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 		status = router.RunForbiddenPlugin
 	case worker.exitCode != 0 || worker.result.Failed:
 		status = router.RunFailed
-		if worker.result.UsageLimit || regexp.MustCompile(cli.UsageLimit).MatchString(worker.result.Error+"\n"+worker.stderr) {
+		errorText := worker.result.Error + "\n" + worker.stderr
+		switch {
+		case regexp.MustCompile(cli.AuthError).MatchString(errorText):
+			status = router.RunAuthFailed
+		case worker.result.UsageLimit || regexp.MustCompile(cli.UsageLimit).MatchString(errorText):
 			status = router.RunUsageLimit
 		}
 	}
@@ -143,7 +147,7 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 		Status:    status,
 		ExitCode:  worker.exitCode,
 		SessionID: worker.result.SessionID,
-		RunFile:   runFile,
+		RunFile:   runFile.Name(),
 	}
 	if err := router.AppendRun(logPath, record); err != nil {
 		return fmt.Errorf("appending the run to the decision log: %w", err)
@@ -154,11 +158,13 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	switch status {
 	case router.RunForbiddenPlugin:
-		return exitError{ExitForbiddenPlugin, fmt.Errorf("%s loaded the %s plugin, which workers must not have; stopped it. Full output: %s", model, worker.forbidden, runFile)}
+		return exitError{ExitForbiddenPlugin, fmt.Errorf("%s loaded the %s plugin, which workers must not have; stopped it. Full output: %s", model, worker.forbidden, runFile.Name())}
+	case router.RunAuthFailed:
+		return exitError{ExitAuthFailed, fmt.Errorf("%s: %s is not signed in; sign it in, then run again. Full output: %s", model, cli.Command, runFile.Name())}
 	case router.RunUsageLimit:
-		return exitError{ExitUsageLimit, fmt.Errorf("%s is at its account's usage limit; re-route to the Claude model for this change kind. Full output: %s", model, runFile)}
+		return exitError{ExitUsageLimit, fmt.Errorf("%s is at its account's usage limit; re-route to the Claude model for this change kind. Full output: %s", model, runFile.Name())}
 	case router.RunFailed:
-		return fmt.Errorf("%s %s failed (exit %d): %s. Full output: %s", model, *role, worker.exitCode, firstLine(worker.result.Error, worker.stderr), runFile)
+		return fmt.Errorf("%s %s failed (exit %d): %s. Full output: %s", model, *role, worker.exitCode, firstLine(worker.result.Error, worker.stderr), runFile.Name())
 	}
 	return nil
 }
@@ -191,16 +197,8 @@ type workerRun struct {
 // startWorker runs the CLI to the end, with its stdout and stderr copied to
 // the run file. A Claude session that loads a forbidden plugin is stopped as
 // soon as its init event shows it, before the model does any work.
-func startWorker(ctx context.Context, cli router.CLI, family router.Family, dir string, argv []string, runFile string) (workerRun, error) {
-	if err := os.MkdirAll(filepath.Dir(runFile), 0o700); err != nil {
-		return workerRun{}, err
-	}
-	file, err := os.OpenFile(runFile, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-	if err != nil {
-		return workerRun{}, err
-	}
-	defer file.Close()
-	shared := &lockedWriter{w: file}
+func startWorker(ctx context.Context, cli router.CLI, family router.Family, dir string, argv []string, runFile io.Writer) (workerRun, error) {
+	shared := &lockedWriter{w: runFile}
 
 	cmd := exec.CommandContext(ctx, cli.Command, argv...)
 	cmd.Dir = dir
@@ -246,6 +244,24 @@ func startWorker(ctx context.Context, cli router.CLI, family router.Family, dir 
 	run.result = router.ParseOutput(family, stdout.Bytes())
 	run.stderr = stderr.String()
 	return run, nil
+}
+
+// createRunFile creates base.log, or base-2.log and on when two runs start in
+// the same second.
+func createRunFile(base string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(base), 0o700); err != nil {
+		return nil, err
+	}
+	for n := 1; ; n++ {
+		path := base + ".log"
+		if n > 1 {
+			path = fmt.Sprintf("%s-%d.log", base, n)
+		}
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+		if !errors.Is(err, os.ErrExist) {
+			return file, err
+		}
+	}
 }
 
 type lockedWriter struct {

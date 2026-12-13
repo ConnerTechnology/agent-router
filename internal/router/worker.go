@@ -11,7 +11,6 @@ type Placeholders struct {
 	Model  string
 	Effort string
 	Dir    string
-	GitDir string
 	Prompt string
 }
 
@@ -22,7 +21,6 @@ func (inst Placeholders) Args(template []string) []string {
 		"{model}", inst.Model,
 		"{effort}", inst.Effort,
 		"{dir}", inst.Dir,
-		"{git_dir}", inst.GitDir,
 		"{prompt}", inst.Prompt,
 	)
 	args := make([]string, len(template))

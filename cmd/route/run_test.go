@@ -13,7 +13,8 @@ import (
 
 // fakeCLIs puts claude, codex and agy on PATH. Each records its arguments,
 // working directory and PSTACK_SESSION_HOOK, then prints what the real CLI
-// prints for FAKE_MODE: ok, fail, usage_limit, or (claude only) pstack, where
+// prints for FAKE_MODE: ok, fail, usage_limit, auth (claude and agy), or
+// (claude only) pstack, where
 // the session loads pstack and would then run for a while.
 const fakeCLI = `#!/bin/sh
 name=$(basename "$0")
@@ -50,6 +51,14 @@ codex:fail)
   exit 2 ;;
 agy:ok)
   echo '{"conversation_id":"agy-conv-1","status":"SUCCESS","response":"no findings","error":""}' ;;
+agy:auth)
+  echo 'Authentication required. Please visit the URL to log in:' >&2
+  echo '{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out"}'
+  exit 1 ;;
+claude:auth)
+  echo '{"type":"system","subtype":"init","session_id":"claude-session-5","plugins":[]}'
+  echo '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}'
+  exit 1 ;;
 agy:usage_limit)
   echo '{"conversation_id":"","status":"ERROR","response":"","error":"You'"'"'ve reached your quota limit. Resets tomorrow."}'
   exit 1 ;;
@@ -155,11 +164,10 @@ func TestBuildStartsClaudeWithTheDecisionsModelAndEffortAndNoPstack(t *testing.T
 		t.Errorf("stdout %q, want the worker's final message", out)
 	}
 	args := e.argv(t, "claude")
-	gitDir := filepath.Join(e.project, ".git")
 	for _, want := range [][]string{
 		{"-p", "--model", "claude-sonnet-5-5", "--effort", "medium"},
 		{"--output-format", "stream-json"},
-		{"--permission-mode", "acceptEdits", "--permission-prompts", "none", "--add-dir", gitDir},
+		{"--permission-mode", "acceptEdits", "--permission-prompts", "none", "--allowedTools", "Bash"},
 		{"--", "Add the {model} status endpoint.\nKeep it small."},
 	} {
 		if !has(args, want...) {
@@ -167,7 +175,7 @@ func TestBuildStartsClaudeWithTheDecisionsModelAndEffortAndNoPstack(t *testing.T
 		}
 	}
 	settings := args[slices.Index(args, "--settings")+1]
-	for _, want := range []string{`"pstack@pstack-claude":false`, `"enabled":true`, `"allowWrite":["` + gitDir + `"]`} {
+	for _, want := range []string{`"pstack@pstack-claude":false`, `"enabled":true`, `"allowUnsandboxedCommands":false`} {
 		if !strings.Contains(settings, want) {
 			t.Errorf("--settings %s lacks %s", settings, want)
 		}
@@ -193,7 +201,7 @@ func TestBuildStartsCodexInAWorkspaceWriteSandbox(t *testing.T) {
 	args := e.argv(t, "codex")
 	for _, want := range [][]string{
 		{"exec", "-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=medium", "-c", "approval_policy=never"},
-		{"-s", "workspace-write", "--add-dir", filepath.Join(e.project, ".git"), "-C", e.project, "--json"},
+		{"-s", "workspace-write", "--dangerously-bypass-hook-trust", "-C", e.project, "--json"},
 	} {
 		if !has(args, want...) {
 			t.Errorf("codex args %q lack %q", args, want)
@@ -217,7 +225,7 @@ func TestReviewersAreReadOnly(t *testing.T) {
 		t.Errorf("codex reviewer args %q, want gpt-6.3-astra at high in the read-only sandbox", codex)
 	}
 	agy := e.argv(t, "agy")
-	if !has(agy, "--model", "gemini-4-neon-high") || !has(agy, "--mode", "plan") || !has(agy, "--output-format", "json") {
+	if !has(agy, "--model", "gemini-4-neon-high", "--add-dir", e.project) || !has(agy, "--mode", "plan") || !has(agy, "--output-format", "json") {
 		t.Errorf("agy reviewer args %q, want neon in plan mode with json output", agy)
 	}
 
@@ -284,6 +292,45 @@ func TestUsageLimitExitsWithItsOwnCode(t *testing.T) {
 		if record["status"] != "usage_limit" {
 			t.Errorf("%s run status %v, want usage_limit", record["model"], record["status"])
 		}
+	}
+}
+
+func TestNotSignedInExitsWithItsOwnCodeNotAsAUsageLimit(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "auth")
+	sonnet := e.decision(t, "additive", mediumAdditive)
+	opus := e.decision(t, "additive", highRisk)
+	for _, args := range [][]string{
+		{"--id", sonnet, "--role", "build"},
+		{"--id", opus, "--role", "review", "--reviewer", "gemini-4-neon-high"},
+	} {
+		_, err := e.run(t, args...)
+		var exit exitError
+		if !errors.As(err, &exit) || exit.code != ExitAuthFailed || !strings.Contains(err.Error(), "not signed in") {
+			t.Errorf("%v: err %v, want exit %d saying not signed in", args, err, ExitAuthFailed)
+		}
+	}
+	for _, record := range e.runRecords(t) {
+		if record["status"] != "auth_failed" {
+			t.Errorf("%s status %v, want auth_failed", record["model"], record["status"])
+		}
+	}
+}
+
+func TestRunsStartedTogetherKeepSeparateRunFiles(t *testing.T) {
+	e := newRunEnv(t)
+	id := e.decision(t, "additive", nil)
+	for range 3 {
+		if _, err := e.run(t, "--id", id, "--role", "build"); err != nil {
+			t.Fatalf("route run: %v", err)
+		}
+	}
+	files := map[any]bool{}
+	for _, record := range e.runRecords(t) {
+		files[record["run_file"]] = true
+	}
+	if len(files) != 3 {
+		t.Errorf("3 runs wrote %d distinct run files: %v", len(files), files)
 	}
 }
 
