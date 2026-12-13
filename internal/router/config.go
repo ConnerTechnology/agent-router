@@ -162,8 +162,8 @@ type RiskRule struct {
 
 // LoadConfig parses the global routing file and applies the project's
 // override file if the project has one. The override changes only the keys it
-// sets; a list it sets replaces the global list. An empty projectDir means no
-// project.
+// sets; a list it sets replaces the global list. It may not set clis or
+// models. An empty projectDir means no project.
 func LoadConfig(global []byte, projectDir string) (Config, error) {
 	var merged map[string]any
 	if _, err := toml.Decode(string(global), &merged); err != nil {
@@ -185,8 +185,13 @@ func LoadConfig(global []byte, projectDir string) (Config, error) {
 			if _, err := toml.Decode(string(override), &over); err != nil {
 				return Config{}, fmt.Errorf("%s: %w", overridePath, err)
 			}
-			if _, ok := over["clis"]; ok {
-				return Config{}, fmt.Errorf("%s: clis can be set only in the global routing file", overridePath)
+			// The override lives in the repo workers edit, so it may not change
+			// what runs (clis) or what a model is (models): `route run` reads
+			// only the global file, and every command must agree with it.
+			for _, key := range []string{"clis", "models"} {
+				if _, ok := over[key]; ok {
+					return Config{}, fmt.Errorf("%s: %s can be set only in the global routing file", overridePath, key)
+				}
 			}
 			mergeInto(merged, over)
 			sum := sha256.Sum256(override)

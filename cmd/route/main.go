@@ -24,6 +24,7 @@ const usage = `usage:
   route eval --labels <labels.jsonl> [--set tune|holdout|all] [--runs N] [--reverse-kinds]
   route run --id <decision id> --role build|review [--reviewer <model>] --dir <worktree> --prompt-file <file>
   route outcome --project <repo dir> --id <decision id> [--checks-passed true|false] [--fix-rounds N] [--redone-by <model>] [--rework-after-merge true|false]
+  route override --project <repo dir> --id <decision id> [--builder <model>] [--reviewer <old>=<new>|<old>=none ...] --reason "<why>"
   route push --project <repo dir>`
 
 func main() {
@@ -50,6 +51,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		return runWorker(ctx, args[1:], stdout)
 	case "outcome":
 		return recordOutcome(args[1:], stdout)
+	case "override":
+		return recordOverride(args[1:], stdout)
 	case "push":
 		return pushLog(args[1:], stdout)
 	}
