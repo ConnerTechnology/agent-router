@@ -1,0 +1,68 @@
+# Global routing file for `route decide`. Edited by hand: a retro's recommended
+# change is a PR to this file. A project can override any key in a
+# .agent-router.toml at its repo root.
+
+# Recorded in each decision as "global@v<version>". Bump it with every change.
+version = "0.1.0"
+
+# Below this confidence on change kind the part goes to the fallback builder.
+# Below it on risk the part counts as high risk.
+confidence_threshold = 0.6
+
+# One part in shadow_rate gets a shadow build (build step 5).
+shadow_rate = 5
+
+# Reviewer candidates, strongest first. A part gets its risk level's number of
+# reviewers, each from a family that is neither the builder's nor already picked.
+reviewers = ["claude-opus-5-5", "gpt-6.3-astra", "gemini-4-neon-high"]
+
+[jev]
+url = "https://api.typesafe.ai/v1/systemone"
+# Pinned so the threshold keeps meaning what it meant when it was set.
+model = "jev-1.14.0"
+timeout_seconds = 10
+kind_question = "What kind of change is this?"
+risk_question = "How costly would a mistake in this change be: regressions, broken compatibility, security, data loss?"
+
+[fallback]
+builder = "claude-opus-5-5"
+effort = "high"
+
+[models]
+"claude-opus-5-5" = { family = "claude" }
+"claude-sonnet-5-5" = { family = "claude" }
+"gpt-6.3-astra" = { family = "openai" }
+"gpt-6.2-sol" = { family = "openai" }
+"gemini-4-neon-high" = { family = "google" }
+
+# Jev reads each criteria text. Never put a model name in one.
+[kinds.additive]
+criteria = "Adds something new, such as an endpoint, command, component, field or file, that follows a pattern already used in the code. Existing behavior stays the same."
+builder = "claude-sonnet-5-5"
+
+[kinds.refactor]
+criteria = "Renames, moves or restructures existing code with no change in behavior. Everything works exactly as before."
+builder = "gpt-6.2-sol"
+
+[kinds.behavior_one]
+criteria = "Changes how existing behavior works in one place, such as fixing a bug or changing one rule."
+builder = "gpt-6.3-astra"
+
+[kinds.behavior_many]
+criteria = "Changes existing behavior in several places that must all change together and stay consistent, such as a data format, a shared rule or a public interface."
+builder = "claude-opus-5-5"
+
+[risk.low]
+criteria = "low"
+effort = "medium"
+reviewers = 0
+
+[risk.medium]
+criteria = "medium"
+effort = "medium"
+reviewers = 1
+
+[risk.high]
+criteria = "high"
+effort = "high"
+reviewers = 2
