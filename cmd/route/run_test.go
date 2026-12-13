@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,15 +15,21 @@ import (
 )
 
 // fakeCLIs puts claude, codex and agy on PATH. Each records its arguments,
-// working directory and PSTACK_SESSION_HOOK, then prints what the real CLI
-// prints for FAKE_MODE: ok, fail, usage_limit, auth (claude and agy), or
-// (claude only) pstack, where
-// the session loads pstack and would then run for a while.
+// working directory and PSTACK_SESSION_HOOK, runs FAKE_RUN (a shell command,
+// as a worker's tool call would) in the worktree when it is set, then prints
+// what the real CLI prints for FAKE_MODE: ok, fail, usage_limit, auth (claude
+// and agy), empty (a successful run with an empty or blank final reply),
+// denied (a successful run in which the CLI refused the worker
+// ` + "`git status`" + `), denied_multiline (agy only: an error of several
+// lines, with a denied action), commentary (codex only: its one message is a
+// progress note), or (claude only) pstack, where the session loads pstack and
+// would then run for a while.
 const fakeCLI = `#!/bin/sh
 name=$(basename "$0")
 printf '%s\0' "$@" > "$FAKE_DIR/$name.args"
 pwd > "$FAKE_DIR/$name.cwd"
 printf '%s' "$PSTACK_SESSION_HOOK" > "$FAKE_DIR/$name.pstack_hook"
+if [ -n "$FAKE_RUN" ]; then sh -c "$FAKE_RUN"; fi
 case "$name:$FAKE_MODE" in
 claude:ok)
   echo '{"type":"system","subtype":"init","session_id":"claude-session-1","plugins":[]}'
@@ -62,6 +71,31 @@ claude:auth)
 agy:usage_limit)
   echo '{"conversation_id":"","status":"ERROR","response":"","error":"You'"'"'ve reached your quota limit. Resets tomorrow."}'
   exit 1 ;;
+claude:empty)
+  echo '{"type":"system","subtype":"init","session_id":"claude-session-6","plugins":[]}'
+  echo '{"type":"result","subtype":"success","is_error":false,"result":" \n","session_id":"claude-session-6"}' ;;
+codex:empty)
+  echo '{"type":"thread.started","thread_id":"codex-thread-3"}'
+  echo '{"type":"turn.completed","usage":{}}' ;;
+agy:empty)
+  echo '{"conversation_id":"agy-conv-2","status":"SUCCESS","response":"","error":""}' ;;
+agy:denied)
+  echo '{"conversation_id":"agy-conv-3","status":"SUCCESS","response":"I could not read the diff.","error":"","denied_actions":[{"action":"command","display_name":"Bash"}]}' ;;
+agy:denied_multiline)
+  echo '{"conversation_id":"agy-conv-4","status":"ERROR","response":"","error":"the plan stopped\nat step 2","denied_actions":[{"action":"command","display_name":"Bash"}]}'
+  exit 1 ;;
+claude:denied)
+  echo '{"type":"system","subtype":"init","session_id":"claude-session-7","plugins":[]}'
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"done without git status","session_id":"claude-session-7","permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"git status"}}]}' ;;
+codex:denied)
+  echo '{"type":"thread.started","thread_id":"codex-thread-4"}'
+  echo '{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"git status","aggregated_output":"","exit_code":null,"status":"declined"}}'
+  echo '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"done without git status"}}'
+  echo '{"type":"turn.completed","usage":{}}' ;;
+codex:commentary)
+  echo '{"type":"thread.started","thread_id":"codex-thread-5"}'
+  echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","phase":"commentary","text":"Reading the diff next."}}'
+  echo '{"type":"turn.completed","usage":{}}' ;;
 *)
   echo "fake $name: no output for mode $FAKE_MODE" >&2
   exit 9 ;;
@@ -87,6 +121,7 @@ func newRunEnv(t *testing.T) *runEnv {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_DIR", e.fakeDir)
 	t.Setenv("FAKE_MODE", "ok")
+	t.Setenv("FAKE_RUN", "")
 	t.Setenv("PSTACK_SESSION_HOOK", "")
 	e.prompt = filepath.Join(e.fakeDir, "prompt.md")
 	if err := os.WriteFile(e.prompt, []byte("Add the {model} status endpoint.\nKeep it small."), 0o600); err != nil {
@@ -228,6 +263,19 @@ func TestReviewersAreReadOnly(t *testing.T) {
 	if !has(agy, "--model", "gemini-4-neon-high", "--add-dir", e.project) || !has(agy, "--mode", "plan") || !has(agy, "--output-format", "json") {
 		t.Errorf("agy reviewer args %q, want neon in plan mode with json output", agy)
 	}
+	if i := slices.Index(agy, "--settings"); i < 0 || i+1 >= len(agy) {
+		t.Errorf("agy reviewer args %q lack --settings", agy)
+	} else {
+		var settings struct {
+			Permissions struct {
+				Allow []string `json:"allow"`
+			} `json:"permissions"`
+		}
+		want := []string{"command(git diff)", "command(git log)", "command(git show)", "command(git status)"}
+		if err := json.Unmarshal([]byte(agy[i+1]), &settings); err != nil || !slices.Equal(settings.Permissions.Allow, want) {
+			t.Errorf("agy --settings %s (%v), want permissions.allow %q", agy[i+1], err, want)
+		}
+	}
 
 	// A Claude reviewer: Astra builds a behavior_one part at medium risk.
 	id = e.decision(t, "behavior_one", mediumAdditive)
@@ -350,6 +398,235 @@ func TestFailedRunExitsNonzeroAndIsNotAUsageLimit(t *testing.T) {
 			t.Errorf("%s status %v, want failed", record["model"], record["status"])
 		}
 	}
+}
+
+// assertFailedRun checks that err is a plain failure (exit 1) and that the
+// last run record is failed, with both the error and the run file holding
+// every one of want.
+func assertFailedRun(t *testing.T, e *runEnv, name string, err error, want ...string) {
+	t.Helper()
+	var exit exitError
+	if err == nil || errors.As(err, &exit) {
+		t.Errorf("%s: err %v, want a plain failure (exit 1)", name, err)
+		return
+	}
+	runs := e.runRecords(t)
+	if len(runs) == 0 {
+		t.Fatalf("%s: no run record", name)
+	}
+	last := runs[len(runs)-1]
+	if last["status"] != "failed" {
+		t.Errorf("%s: status %v, want failed", name, last["status"])
+	}
+	output, readErr := os.ReadFile(last["run_file"].(string))
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	_, line, _ := strings.Cut(string(output), "\nroute: run failed: ")
+	for _, text := range want {
+		if !strings.Contains(err.Error(), text) {
+			t.Errorf("%s: err %q lacks %q", name, err, text)
+		}
+		if !strings.Contains(line, text) {
+			t.Errorf("%s: run file %q lacks route's failure line with %q", name, output, text)
+		}
+	}
+}
+
+func TestEmptyFinalReplyFailsTheRun(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "empty")
+	sonnet := e.decision(t, "additive", mediumAdditive)
+	sol := e.decision(t, "refactor", nil)
+	opus := e.decision(t, "additive", highRisk)
+	for name, args := range map[string][]string{
+		"claude": {"--id", sonnet, "--role", "build"},
+		"codex":  {"--id", sol, "--role", "build"},
+		"agy":    {"--id", opus, "--role", "review", "--reviewer", "gemini-4-neon-high"},
+	} {
+		out, err := e.run(t, args...)
+		if out != "" {
+			t.Errorf("%s: stdout %q, want nothing", name, out)
+		}
+		assertFailedRun(t, e, name, err, "no final reply")
+	}
+}
+
+func TestAgyRunWithDeniedActionsFails(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "denied")
+	id := e.decision(t, "additive", highRisk)
+	_, err := e.run(t, "--id", id, "--role", "review", "--reviewer", "gemini-4-neon-high")
+	assertFailedRun(t, e, "agy", err, "denied", "Bash (command)")
+}
+
+func TestDeniedToolCallsFailAReview(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "denied")
+	codex := e.decision(t, "additive", mediumAdditive)      // Astra reviews
+	claude := e.decision(t, "behavior_one", mediumAdditive) // Opus reviews
+	for _, c := range []struct{ id, reviewer, denied string }{
+		{codex, "gpt-6.3-astra", "command: git status"},
+		{claude, "claude-opus-5-5", "Bash: git status"},
+	} {
+		_, err := e.run(t, "--id", c.id, "--role", "review", "--reviewer", c.reviewer)
+		assertFailedRun(t, e, c.reviewer, err, "denied the reviewer", c.denied)
+		runs := e.runRecords(t)
+		if denied := runs[len(runs)-1]["denied"]; !slices.Equal(toStrings(denied), []string{c.denied}) {
+			t.Errorf("%s: run record denied %v, want [%s]", c.reviewer, denied, c.denied)
+		}
+	}
+}
+
+func TestDeniedToolCallsInABuildWarnAndAreRecorded(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "denied")
+	sonnet := e.decision(t, "additive", mediumAdditive)
+	sol := e.decision(t, "refactor", nil)
+	for _, c := range []struct{ id, denied string }{
+		{sonnet, "Bash: git status"},
+		{sol, "command: git status"},
+	} {
+		var out string
+		var err error
+		warning := captureStderr(t, func() { out, err = e.run(t, "--id", c.id, "--role", "build") })
+		if err != nil {
+			t.Fatalf("%s: route run: %v", c.denied, err)
+		}
+		if out != "done without git status\n" {
+			t.Errorf("%s: stdout %q, want the worker's final message", c.denied, out)
+		}
+		if !strings.Contains(warning, "warning") || !strings.Contains(warning, "denied the builder") || !strings.Contains(warning, c.denied) {
+			t.Errorf("%s: stderr %q, want a warning naming the denial", c.denied, warning)
+		}
+		runs := e.runRecords(t)
+		last := runs[len(runs)-1]
+		if last["status"] != "ok" || !slices.Equal(toStrings(last["denied"]), []string{c.denied}) {
+			t.Errorf("%s: run record %v, want ok with denied [%s]", c.denied, last, c.denied)
+		}
+	}
+}
+
+func TestCodexCommentaryIsNotAFinalReply(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "commentary")
+	id := e.decision(t, "refactor", nil)
+	out, err := e.run(t, "--id", id, "--role", "build")
+	if out != "" {
+		t.Errorf("stdout %q, want nothing", out)
+	}
+	assertFailedRun(t, e, "codex", err, "no final reply")
+}
+
+func TestAgyErrorOfSeveralLinesKeepsTheDenials(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "denied_multiline")
+	id := e.decision(t, "additive", highRisk)
+	_, err := e.run(t, "--id", id, "--role", "review", "--reviewer", "gemini-4-neon-high")
+	assertFailedRun(t, e, "agy", err, "denied", "Bash (command)", "the plan stopped")
+}
+
+// commit makes an empty commit in the test project, without the user's hooks
+// or signing.
+const commit = "git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m "
+
+// dirtyProject gives the project a commit, a changed tracked file and an
+// untracked file, as a builder's uncommitted change would.
+func dirtyProject(t *testing.T, e *runEnv) {
+	t.Helper()
+	write := func(name, text string) {
+		if err := os.WriteFile(filepath.Join(e.project, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("main.go", "package main\n")
+	cmd := exec.Command("sh", "-c", "git add main.go && "+commit+"base")
+	cmd.Dir = e.project
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("committing: %v %s", err, out)
+	}
+	write("main.go", "package main\n\nfunc main() {}\n")
+	write("status.go", "package main\n")
+}
+
+// reviewerDecisions holds a decision for each family's reviewer.
+func reviewerDecisions(t *testing.T, e *runEnv) map[string]string {
+	t.Helper()
+	high := e.decision(t, "additive", highRisk) // Astra and Neon review
+	return map[string]string{
+		"gpt-6.3-astra":      high,
+		"gemini-4-neon-high": high,
+		"claude-opus-5-5":    e.decision(t, "behavior_one", mediumAdditive),
+	}
+}
+
+func TestReviewerThatChangesTheWorktreeFails(t *testing.T) {
+	for _, c := range []struct{ name, run, want string }{
+		{"new file", "echo notes > notes.txt", "notes.txt"},
+		{"git diff --output", "git diff --output=review.diff", "review.diff"},
+		{"untracked file edited", "echo more >> status.go", "status.go"},
+		{"tracked file edited", "echo more >> main.go", "main.go"},
+		{"tracked file reverted", "git checkout -q -- main.go", "main.go"},
+		{"commit", commit + "review", "HEAD moved"},
+	} {
+		for _, reviewer := range []string{"gpt-6.3-astra", "gemini-4-neon-high", "claude-opus-5-5"} {
+			t.Run(c.name+"/"+reviewer, func(t *testing.T) {
+				e := newRunEnv(t)
+				dirtyProject(t, e)
+				id := reviewerDecisions(t, e)[reviewer]
+				t.Setenv("FAKE_RUN", c.run)
+				_, err := e.run(t, "--id", id, "--role", "review", "--reviewer", reviewer)
+				assertFailedRun(t, e, reviewer, err, "changed the worktree", c.want)
+			})
+		}
+	}
+}
+
+func TestReviewerThatOnlyReadsTheWorktreePasses(t *testing.T) {
+	e := newRunEnv(t)
+	dirtyProject(t, e)
+	// Plain git status refreshes the index, which is not the worktree.
+	t.Setenv("FAKE_RUN", "git status >/dev/null && git diff >/dev/null && git log >/dev/null && cat main.go >/dev/null")
+	for reviewer, id := range reviewerDecisions(t, e) {
+		if _, err := e.run(t, "--id", id, "--role", "review", "--reviewer", reviewer); err != nil {
+			t.Errorf("%s: route run: %v", reviewer, err)
+		}
+	}
+	for _, record := range e.runRecords(t) {
+		if record["status"] != "ok" {
+			t.Errorf("%s: status %v, want ok", record["model"], record["status"])
+		}
+	}
+}
+
+func toStrings(value any) []string {
+	var out []string
+	list, _ := value.([]any)
+	for _, item := range list {
+		text, _ := item.(string)
+		out = append(out, text)
+	}
+	return out
+}
+
+// captureStderr returns what fn writes to os.Stderr.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := os.Stderr
+	os.Stderr = writer
+	done := make(chan string)
+	go func() {
+		data, _ := io.ReadAll(reader)
+		done <- string(data)
+	}()
+	fn()
+	os.Stderr = saved
+	writer.Close()
+	return <-done
 }
 
 func TestClaudeWorkerThatLoadsPstackIsStopped(t *testing.T) {

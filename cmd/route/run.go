@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -117,9 +118,42 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 		return err
 	}
 	defer runFile.Close()
+	// A reviewer must leave the worktree as it found it. The CLIs' allow rules
+	// cannot promise that (`git diff --output=<file>` writes a file), so route
+	// compares the worktree before and after.
+	var before worktreeState
+	if router.Role(*role) == router.Review {
+		if before, err = snapshotWorktree(ctx, worktree); err != nil {
+			return err
+		}
+	}
 	worker, err := startWorker(ctx, cli, family, worktree, argv, runFile)
 	if err != nil {
 		return err
+	}
+	changed := ""
+	if router.Role(*role) == router.Review {
+		after, err := snapshotWorktree(ctx, worktree)
+		if err != nil {
+			changed = "route could not check the worktree after the review: " + err.Error()
+		} else {
+			changed = before.diff(after)
+		}
+	}
+
+	// Denied tool calls fail a review, which cannot be trusted without the
+	// reads it was refused; a build may have worked around them, so they only
+	// warn. Each reason goes first in the error, so its first line keeps it.
+	if len(worker.result.Denied) > 0 {
+		denied := fmt.Sprintf("%s denied the %s these actions: %s", cli.Command, roleNoun(router.Role(*role)), strings.Join(worker.result.Denied, ", "))
+		if router.Role(*role) == router.Review {
+			worker.result.Failed, worker.result.Error = true, prependError(denied, worker.result.Error)
+		} else {
+			fmt.Fprintf(os.Stderr, "route: warning: %s\n", denied)
+		}
+	}
+	if changed != "" {
+		worker.result.Failed, worker.result.Error = true, prependError(changed, worker.result.Error)
 	}
 
 	status := router.RunOK
@@ -136,6 +170,15 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 			status = router.RunUsageLimit
 		}
 	}
+	if changed != "" {
+		status = router.RunFailed
+	}
+	// The CLI's own output may look like success (an empty reply, an agy run
+	// with denied actions, a reviewer that wrote a file), so the run file ends with why route failed it.
+	failure := firstLine(worker.result.Error, worker.stderr)
+	if status == router.RunFailed {
+		fmt.Fprintf(runFile, "\nroute: run failed: %s\n", failure)
+	}
 	record := router.RunRecord{
 		Decision:  *id,
 		Role:      router.Role(*role),
@@ -148,12 +191,13 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 		ExitCode:  worker.exitCode,
 		SessionID: worker.result.SessionID,
 		RunFile:   runFile.Name(),
+		Denied:    worker.result.Denied,
 	}
 	if err := router.AppendRun(logPath, record); err != nil {
 		return fmt.Errorf("appending the run to the decision log: %w", err)
 	}
 
-	if worker.result.Final != "" {
+	if strings.TrimSpace(worker.result.Final) != "" {
 		fmt.Fprintln(stdout, worker.result.Final)
 	}
 	switch status {
@@ -164,7 +208,7 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 	case router.RunUsageLimit:
 		return exitError{ExitUsageLimit, fmt.Errorf("%s is at its account's usage limit; re-route to the Claude model for this change kind. Full output: %s", model, runFile.Name())}
 	case router.RunFailed:
-		return fmt.Errorf("%s %s failed (exit %d): %s. Full output: %s", model, *role, worker.exitCode, firstLine(worker.result.Error, worker.stderr), runFile.Name())
+		return fmt.Errorf("%s %s failed (exit %d): %s. Full output: %s", model, *role, worker.exitCode, failure, runFile.Name())
 	}
 	return nil
 }
@@ -273,6 +317,107 @@ func (inst *lockedWriter) Write(p []byte) (int, error) {
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
 	return inst.w.Write(p)
+}
+
+func roleNoun(role router.Role) string {
+	if role == router.Build {
+		return "builder"
+	}
+	return "reviewer"
+}
+
+// prependError puts reason before the error text, on the same line.
+func prependError(reason, text string) string {
+	if strings.TrimSpace(text) == "" {
+		return reason
+	}
+	return reason + "; " + text
+}
+
+// worktreeState is what a worktree looks like to git: its HEAD, and each
+// path `git status` lists with its status and a hash of its content.
+type worktreeState struct {
+	head  string
+	files map[string]string
+}
+
+// snapshotWorktree records the worktree's HEAD and every changed or
+// untracked file, as `git status --porcelain=v1 -uall` lists them, with the
+// hash of each one's content.
+func snapshotWorktree(ctx context.Context, dir string) (worktreeState, error) {
+	git := func(args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		// git status would otherwise refresh the index, a write of its own.
+		cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("git %s in %s: %w: %s", strings.Join(args, " "), dir, err, strings.TrimSpace(stderr.String()))
+		}
+		return out, nil
+	}
+	// A repo with no commits has no HEAD; that is a state like any other.
+	head, _ := git("rev-parse", "--verify", "--quiet", "HEAD")
+	status, err := git("status", "--porcelain=v1", "-uall", "-z", "--no-renames")
+	if err != nil {
+		return worktreeState{}, err
+	}
+	state := worktreeState{head: strings.TrimSpace(string(head)), files: map[string]string{}}
+	for entry := range strings.SplitSeq(strings.TrimSuffix(string(status), "\x00"), "\x00") {
+		if len(entry) < 4 {
+			continue
+		}
+		code, path := entry[:2], entry[3:]
+		state.files[path] = code + " " + contentHash(filepath.Join(dir, path))
+	}
+	return state, nil
+}
+
+func contentHash(path string) string {
+	data, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "missing"
+	case err != nil:
+		return "unreadable"
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+// diff says how the worktree changed between inst and after, or "" when it
+// did not.
+func (inst worktreeState) diff(after worktreeState) string {
+	var changes []string
+	if inst.head != after.head {
+		changes = append(changes, fmt.Sprintf("HEAD moved from %s to %s", orNone(inst.head), orNone(after.head)))
+	}
+	var paths []string
+	for path, was := range inst.files {
+		if after.files[path] != was {
+			paths = append(paths, path)
+		}
+	}
+	for path := range after.files {
+		if _, ok := inst.files[path]; !ok {
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) > 0 {
+		slices.Sort(paths)
+		changes = append(changes, "files changed: "+strings.Join(paths, ", "))
+	}
+	if len(changes) == 0 {
+		return ""
+	}
+	return "the reviewer changed the worktree, which reviewers must leave as it was: " + strings.Join(changes, "; ")
+}
+
+func orNone(head string) string {
+	if head == "" {
+		return "no commit"
+	}
+	return head
 }
 
 func firstLine(texts ...string) string {
