@@ -51,6 +51,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
   - A retro skill: runs the eval, reads Entire transcripts of failed parts, and recommends a change to the routing file or none.
 - nixos-config installs `route` and both skills on ct-conner-technology-dev, pinned to a release, like the other tools.
 - pstack is not changed. It is a third-party plugin, and this sits beside it.
+- Every builder runs pstack. Claude subagents get it from the managed plugin, and Codex and agy load its session-start mandate even when run headless (`codex exec`, `agy -p`), checked on 2026-12-13. pstack would have each worker start its own helper agents and review panels, which would spend more of that account's limit, repeat the lead's cross-family review, and credit the builder's model with work other agents did. So every builder's brief starts with `Read <path>/worker.md before anything else.`, the pstack delegate guide at that runtime's install path, then says the worker builds one part, starts no review panels of its own, and that review comes from the lead's reviewers. Reviewers and shadow builders get the same opening line.
 
 ### Routing
 
@@ -106,7 +107,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 1. Thomas and the lead agree on X. The lead opens the parent issue.
 2. The lead splits X into parts, each small enough to build and check on its own, in build order.
 3. For each part, the lead runs `route decide` with the part's short description. `route` asks Jev, applies the routing file, and prints a decision. The lead opens the sub-issue from it.
-4. The lead dispatches the builder in a fresh worktree on a new branch: a Claude subagent for Claude models, `codex exec -m <model>` for ChatGPT, `agy -p --model <model>` for Gemini. A shadow part also gets a second builder in its own worktree.
+4. The lead dispatches the builder, with the delegate brief described under "Pieces", in a fresh worktree on a new branch: a Claude subagent for Claude models, `codex exec -m <model>` for ChatGPT, `agy -p --model <model>` for Gemini. A shadow part also gets a second builder in its own worktree.
 5. The project's checks run on the diff. Reviewers read the diff and the evidence. Fix rounds go back to the builder.
 6. The lead reviews the diff itself, merges, and runs `route outcome`. The PR closes the sub-issue.
 7. When all parts are merged: development build, Thomas tests, "ship it," production release, report.
