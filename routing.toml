@@ -8,7 +8,7 @@
 # builders or model names. Never put a model name in any text Jev reads.
 
 # Recorded in each decision as "global@v<version>". Bump it with every change.
-version = "0.4.1"
+version = "0.4.2"
 
 # One part in shadow_rate gets a shadow build (build step 5).
 shadow_rate = 5
@@ -134,8 +134,13 @@ review = ["exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-c"
 # agy: Gemini only reviews in version 1. The model name carries the effort.
 # Plan mode refuses edits; --sandbox restricts its terminal. --add-dir names
 # the worktree as the workspace, as Entire expects.
+#
+# agy keeps its sign-in in the keyring unless it sees an SSH session. Headless
+# runs have neither a keyring nor SSH variables, so it is told to use the
+# token file the interactive sign-in wrote.
 [clis.google]
 command = "agy"
+env = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1" }
 usage_limit = "(?i)quota limit|exhausted your quota|RESOURCE_EXHAUSTED|usage limit reached"
 auth_error = "(?i)authentication (failed|required)|please sign in"
 review = ["-p", "{prompt}", "--model", "{model}", "--add-dir", "{dir}", "--mode", "plan", "--sandbox", "--output-format", "json"]
