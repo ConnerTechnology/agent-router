@@ -174,6 +174,38 @@ func TestOutcomeRejections(t *testing.T) {
 	e.mustOutcome(t, "--id", id, "--rework-after-merge", "true")
 }
 
+func TestOutcomeWithNoFieldsIsRefused(t *testing.T) {
+	e := newEnv(t)
+	id := e.mustDecide(t, "a part")["id"].(string)
+	e.mustOutcome(t, "--id", id, "--checks-passed", "true", "--fix-rounds", "0")
+	before := e.rawLines(t)
+
+	if _, err := e.outcome(t, "--id", id); err == nil || !strings.Contains(err.Error(), "needs at least one of") || !strings.Contains(err.Error(), "usage") {
+		t.Errorf("err %v, want a usage error naming the outcome flags", err)
+	}
+	if after := e.rawLines(t); !reflect.DeepEqual(after, before) {
+		t.Errorf("refused outcome changed the log:\n%q\nwas\n%q", after, before)
+	}
+}
+
+// A lookup of an unknown id in a project with no log leaves no log behind, so
+// route push has no empty log to push.
+func TestUnknownIdOnAMissingLogCreatesNoLog(t *testing.T) {
+	e := newRunEnv(t)
+	if _, err := e.outcome(t, "--id", "2026-01-01-0042", "--checks-passed", "true", "--fix-rounds", "0"); err == nil || !strings.Contains(err.Error(), "no decision") {
+		t.Errorf("route outcome: err %v, want no decision", err)
+	}
+	if _, err := e.run(t, "--id", "2026-01-01-0042", "--role", "build"); err == nil || !strings.Contains(err.Error(), "no decision") {
+		t.Errorf("route run: err %v, want no decision", err)
+	}
+	if e.argv(t, "claude") != nil {
+		t.Error("claude started for an unknown id")
+	}
+	if _, err := os.Stat(filepath.Join(e.stateDir, "agent-router")); !os.IsNotExist(err) {
+		t.Errorf("a lookup created the state dir or the log: %v", err)
+	}
+}
+
 func TestOutcomeRefusesAnotherProjectsDecision(t *testing.T) {
 	e := newEnv(t)
 	id := e.mustDecide(t, "a part")["id"].(string)

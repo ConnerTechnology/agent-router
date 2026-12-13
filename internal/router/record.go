@@ -3,8 +3,10 @@ package router
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -84,7 +86,7 @@ func LogPath(project string) (string, error) {
 // log as one line. The log is locked while it is read and written, so two
 // `route decide` runs never get the same id.
 func AppendRecord(path string, record *Record, now time.Time) error {
-	return withLog(path, syscall.LOCK_EX, func(file *os.File) error {
+	return withLog(path, createLog, syscall.LOCK_EX, func(file *os.File) error {
 		day := now.Format("2006-01-02")
 		sameDay := 0
 		if err := eachLine(file, func(line []byte) {
@@ -101,15 +103,24 @@ func AppendRecord(path string, record *Record, now time.Time) error {
 }
 
 // FindDecision returns the project's decision with this id from the log, with
-// its outcome lines and run records folded in.
+// its outcome lines and run records folded in. A missing log has no
+// decisions, and FindDecision leaves it missing.
 func FindDecision(path, project, id string) (Record, error) {
 	var found Record
-	err := withLog(path, syscall.LOCK_SH, func(file *os.File) error {
+	err := withLog(path, readLog, syscall.LOCK_SH, func(file *os.File) error {
 		var err error
 		found, err = foldDecision(file, path, project, id)
 		return err
 	})
-	return found, err
+	return found, notFoundIfMissing(err, path, id)
+}
+
+// notFoundIfMissing reports a missing log as a decision not found in it.
+func notFoundIfMissing(err error, path, id string) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("no decision %q in %s: the log does not exist", id, path)
+	}
+	return err
 }
 
 // foldDecision reads the decision with this id from the log and refuses it
@@ -212,7 +223,7 @@ func AppendOutcome(path, project string, outcome OutcomeRecord, now time.Time) (
 		return Record{}, fmt.Errorf("fix rounds %d: must be 0 or more", *outcome.FixRounds)
 	}
 	var folded Record
-	err := withLog(path, syscall.LOCK_EX, func(file *os.File) error {
+	err := withLog(path, appendLog, syscall.LOCK_EX, func(file *os.File) error {
 		decision, err := foldDecision(file, path, project, outcome.Decision)
 		if err != nil {
 			return err
@@ -227,17 +238,14 @@ func AppendOutcome(path, project string, outcome OutcomeRecord, now time.Time) (
 		folded = decision
 		return nil
 	})
-	return folded, err
+	return folded, notFoundIfMissing(err, path, outcome.Decision)
 }
 
 // ReadLog returns the whole log, read under a shared lock so it never ends in
 // half a line.
 func ReadLog(path string) ([]byte, error) {
-	if _, err := os.Stat(path); err != nil {
-		return nil, err
-	}
 	var data []byte
-	err := withLog(path, syscall.LOCK_SH, func(file *os.File) error {
+	err := withLog(path, readLog, syscall.LOCK_SH, func(file *os.File) error {
 		var err error
 		data, err = io.ReadAll(file)
 		return err
@@ -296,14 +304,24 @@ type RunRecord struct {
 // AppendRun appends a run record to the log.
 func AppendRun(path string, run RunRecord) error {
 	run.Record = "run"
-	return withLog(path, syscall.LOCK_EX, func(file *os.File) error { return appendLine(file, run) })
+	return withLog(path, createLog, syscall.LOCK_EX, func(file *os.File) error { return appendLine(file, run) })
 }
 
-func withLog(path string, lock int, fn func(*os.File) error) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+// How withLog opens the log. Only a writer that creates a record may create
+// the log; a lookup on a missing log fails with an os.ErrNotExist error.
+const (
+	readLog   = os.O_RDONLY
+	appendLog = os.O_RDWR | os.O_APPEND
+	createLog = os.O_CREATE | os.O_RDWR | os.O_APPEND
+)
+
+func withLog(path string, mode, lock int, fn func(*os.File) error) error {
+	if mode&os.O_CREATE != 0 {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	file, err := os.OpenFile(path, mode, 0o600)
 	if err != nil {
 		return err
 	}

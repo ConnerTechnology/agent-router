@@ -42,6 +42,9 @@ func recordOutcome(args []string, stdout io.Writer) error {
 	if *project == "" || *id == "" || flags.NArg() > 0 {
 		return errors.New(usage)
 	}
+	if outcome.ChecksPassed == nil && outcome.FixRounds == nil && outcome.RedoneBy == nil && outcome.ReworkAfterMerge == nil {
+		return errors.New("route outcome needs at least one of --checks-passed, --fix-rounds, --redone-by, --rework-after-merge\n" + usage)
+	}
 	outcome.Decision = *id
 
 	if outcome.RedoneBy != nil {
