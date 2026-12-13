@@ -213,20 +213,22 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 	return nil
 }
 
-// pick returns the model the decision allows for this role: the builder, or
-// the lead's override of it, or one of the decision's reviewers.
+// pick returns the model the decision allows for this role, with the lead's
+// overrides folded in: the current builder, or one of the current reviewers.
 func pick(decision router.Record, role router.Role, reviewer string) (string, error) {
 	if role == router.Build {
 		if reviewer != "" {
 			return "", errors.New("--reviewer goes with --role review")
 		}
-		if decision.Override != nil {
-			return decision.Override.Builder, nil
-		}
-		return decision.Builder, nil
+		return decision.CurrentBuilder(), nil
 	}
-	if !slices.Contains(decision.Reviewers, reviewer) {
-		return "", fmt.Errorf("decision %s has no reviewer %q; its reviewers are %v", decision.ID, reviewer, decision.Reviewers)
+	reviewers := decision.CurrentReviewers()
+	if !slices.Contains(reviewers, reviewer) {
+		replaced := ""
+		if slices.Contains(decision.Reviewers, reviewer) {
+			replaced = " (an override replaced it)"
+		}
+		return "", fmt.Errorf("decision %s has no reviewer %q%s; its reviewers are %v", decision.ID, reviewer, replaced, reviewers)
 	}
 	return reviewer, nil
 }

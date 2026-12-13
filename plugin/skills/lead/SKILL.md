@@ -51,10 +51,13 @@ Create a missing label with `gh label create`. Use `kind:none` when Jev's answer
 ### Overriding
 
 ```sh
-route override --id <id> --builder <model> --reason "<why>"
+route override --project <repo> --id <id> --builder <model> --reason "<why>"
+route override --project <repo> --id <id> --reviewer <old model>=<new model> --reason "<why>"
 ```
 
-Override only when you know something Jev cannot see from one sentence, for example the builder has already failed on this code in this project. "I prefer Opus" is not a reason. The log keeps both picks, so the retro can compare them. Note the override on the sub-issue.
+Each call changes one pick: the builder, or one reviewer. Override only when you know something Jev cannot see from one sentence, for example the builder has already failed on this code in this project, or when a pick cannot run (see "When `route run` fails"). "I prefer Opus" is not a reason. The log keeps both picks, so the retro can compare them, and `route run` starts only the current ones. Note the override on the sub-issue.
+
+Reviewers stay in families other than the builder's and each other's, and `route override` refuses anything else. To move the builder into a reviewer's family, replace that reviewer first, then the builder.
 
 ## 4. Build
 
@@ -84,14 +87,14 @@ It prints the builder's final message. The full output is in the run file it nam
 | Exit | Meaning | Do |
 |---|---|---|
 | 1 | The worker failed or printed no result | Read the run file. Fix the brief or the environment and run again. Do not count it as a fix round. |
-| 3 | The model's account is at its usage limit | Builder: override to the Claude model for the kind (Sonnet for `additive` and `refactor`, Opus for `behavior_one` and `behavior_many`) with reason `usage_limit: <model>`. Reviewer: replace it the same way, keeping it in another family from the builder. |
+| 3 | The model's account is at its usage limit | Builder: `route override --project <repo> --id <id> --builder <Claude model> --reason "usage_limit: <model>"`, with the Claude model for the kind (Sonnet for `additive` and `refactor`, Opus for `behavior_one` and `behavior_many`). Reviewer: `route override --project <repo> --id <id> --reviewer <model>=<new model> --reason "usage_limit: <model>"`, with a new model from a family that is neither the builder's nor another reviewer's. Then run the new pick. |
 | 4 | A Claude worker loaded pstack or another lead-only plugin | The machine's settings are wrong. Stop and tell Thomas; don't work around it. |
-| 5 | The CLI is not signed in | Tell Thomas which CLI to sign in. Meanwhile, re-route as for exit 3 with reason `auth_failed: <cli>`. |
+| 5 | The CLI is not signed in | Tell Thomas which CLI to sign in. Meanwhile, override as for exit 3 with reason `auth_failed: <cli>`, for example `route override --project <repo> --id <id> --reviewer gemini-4-neon-high=<new model> --reason "auth_failed: agy"`. |
 
 ## 5. Check and review
 
 1. Run the project's checks yourself in the worktree. A failure goes back to the builder as a fix round (step 6).
-2. For each reviewer in the decision, write a review brief: the part's description, the diff range (`git diff origin/main...HEAD`), the checks you ran and their result, and what to look for: bugs, missed cases, breaking changes, security. Ask for findings ranked most severe first, each with a concrete failing case, and nothing else. Reviewers can read but not change anything.
+2. For each reviewer in the decision (the `override.reviewers` when you overrode one), write a review brief: the part's description, the diff range (`git diff origin/main...HEAD`), the checks you ran and their result, and what to look for: bugs, missed cases, breaking changes, security. Ask for findings ranked most severe first, each with a concrete failing case, and nothing else. Reviewers can read but not change anything.
 
    ```sh
    route run --id <id> --role review --reviewer <model> --dir <worktree> --prompt-file <review brief>

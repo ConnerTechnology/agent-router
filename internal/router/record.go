@@ -47,9 +47,47 @@ type JevRecord struct {
 	*Answer
 }
 
+// Override is the lead's current picks for a decision, folded from its
+// override lines: Builder and Reviewers are what `route run` starts, with
+// the router's own picks left in the record's builder and reviewers, so the
+// retro can compare the two. Changes lists each override line in log order,
+// with its reason. A record with no override lines has a nil Override.
 type Override struct {
-	Builder string `json:"builder"`
-	Reason  string `json:"reason"`
+	Builder   string           `json:"builder"`
+	Reviewers []string         `json:"reviewers"`
+	Changes   []OverrideChange `json:"changes"`
+}
+
+// OverrideChange is one override line as the folded record shows it: either
+// a new builder or one reviewer replaced, and why.
+type OverrideChange struct {
+	Builder    string        `json:"builder,omitempty"`
+	Reviewer   *ReviewerSwap `json:"reviewer,omitempty"`
+	Reason     string        `json:"reason"`
+	RecordedAt time.Time     `json:"recorded_at"`
+}
+
+type ReviewerSwap struct {
+	Old string `json:"old"`
+	New string `json:"new"`
+}
+
+// CurrentBuilder is the builder `route run` starts: the lead's override, or
+// the router's pick.
+func (inst Record) CurrentBuilder() string {
+	if inst.Override != nil {
+		return inst.Override.Builder
+	}
+	return inst.Builder
+}
+
+// CurrentReviewers are the reviewers `route run` accepts: the router's picks
+// with the lead's replacements made.
+func (inst Record) CurrentReviewers() []string {
+	if inst.Override != nil {
+		return inst.Override.Reviewers
+	}
+	return inst.Reviewers
 }
 
 type Shadow struct {
@@ -127,11 +165,13 @@ func notFoundIfMissing(err error, path, id string) error {
 // when it belongs to another project: two projects can share a log, since
 // LogPath turns both acme-tools/api and acme/tools-api into one file name.
 // Its outcome is the decision line's, then each outcome line for it in order,
-// a later line setting only the fields it has. Its entire_sessions gains the
-// session ids of its run records, in run order, each once.
+// a later line setting only the fields it has. Its override takes each
+// override line for it in order. Its entire_sessions gains the session ids of
+// its run records, in run order, each once.
 func foldDecision(file *os.File, path, project, id string) (Record, error) {
 	var found *Record
 	var outcomes []OutcomeRecord
+	var overrides []OverrideRecord
 	var sessions []string
 	err := eachLine(file, func(line []byte) {
 		var kind struct {
@@ -151,6 +191,11 @@ func foldDecision(file *os.File, path, project, id string) (Record, error) {
 			if json.Unmarshal(line, &outcome) == nil && outcome.Decision == id {
 				outcomes = append(outcomes, outcome)
 			}
+		case "override":
+			var override OverrideRecord
+			if json.Unmarshal(line, &override) == nil && override.Decision == id {
+				overrides = append(overrides, override)
+			}
 		case "run":
 			var run RunRecord
 			if json.Unmarshal(line, &run) == nil && run.Decision == id {
@@ -169,6 +214,9 @@ func foldDecision(file *os.File, path, project, id string) (Record, error) {
 	}
 	for _, outcome := range outcomes {
 		found.Outcome.apply(outcome)
+	}
+	for _, override := range overrides {
+		found.applyOverride(override)
 	}
 	if found.EntireSessions == nil {
 		found.EntireSessions = []string{}
@@ -239,6 +287,130 @@ func AppendOutcome(path, project string, outcome OutcomeRecord, now time.Time) (
 		return nil
 	})
 	return folded, notFoundIfMissing(err, path, outcome.Decision)
+}
+
+// OverrideRecord is the log line `route override` appends. It has no id of its
+// own; Decision links it to the decision whose picks it changes. It sets
+// either Builder or Reviewer, never both.
+type OverrideRecord struct {
+	Record     string        `json:"record"` // always "override"
+	Decision   string        `json:"decision"`
+	Builder    string        `json:"builder,omitempty"`
+	Reviewer   *ReviewerSwap `json:"reviewer,omitempty"`
+	Reason     string        `json:"reason"`
+	RecordedAt time.Time     `json:"recorded_at"`
+}
+
+// applyOverride folds one override line into the record's current picks.
+func (inst *Record) applyOverride(line OverrideRecord) {
+	if inst.Override == nil {
+		inst.Override = &Override{
+			Builder:   inst.Builder,
+			Reviewers: append([]string{}, inst.Reviewers...),
+			Changes:   []OverrideChange{},
+		}
+	}
+	if line.Builder != "" {
+		inst.Override.Builder = line.Builder
+	}
+	if line.Reviewer != nil {
+		if i := slices.Index(inst.Override.Reviewers, line.Reviewer.Old); i >= 0 {
+			inst.Override.Reviewers[i] = line.Reviewer.New
+		}
+	}
+	inst.Override.Changes = append(inst.Override.Changes, OverrideChange{
+		Builder:    line.Builder,
+		Reviewer:   line.Reviewer,
+		Reason:     line.Reason,
+		RecordedAt: line.RecordedAt,
+	})
+}
+
+// checkOverride refuses an override the routing could not run or that would
+// break the family rules against the decision's current picks: a reviewer is
+// never from the builder's family, and no two reviewers share a family.
+func checkOverride(cfg Config, decision Record, line OverrideRecord) error {
+	if strings.TrimSpace(line.Reason) == "" {
+		return errors.New("an override needs a reason")
+	}
+	if (line.Builder == "") == (line.Reviewer == nil) {
+		return errors.New("an override changes either the builder or one reviewer")
+	}
+	builder, reviewers := decision.CurrentBuilder(), decision.CurrentReviewers()
+	family := func(name string) Family { return cfg.Models[name].Family }
+	model := func(name, role string) error {
+		m, ok := cfg.Models[name]
+		if !ok {
+			return fmt.Errorf("%s is not a model in the routing file", name)
+		}
+		cli := cfg.CLIs[m.Family]
+		if args := map[string][]string{"build": cli.Build, "review": cli.Review}[role]; len(args) == 0 {
+			return fmt.Errorf("%s cannot %s: clis.%s has no %s", name, role, m.Family, role)
+		}
+		return nil
+	}
+
+	if line.Builder != "" {
+		if line.Builder == builder {
+			return fmt.Errorf("%s already builds decision %s", builder, decision.ID)
+		}
+		if err := model(line.Builder, "build"); err != nil {
+			return err
+		}
+		for _, reviewer := range reviewers {
+			if family(reviewer) == family(line.Builder) {
+				return fmt.Errorf("%s is in the %s family, as reviewer %s is; replace that reviewer first", line.Builder, family(reviewer), reviewer)
+			}
+		}
+		return nil
+	}
+
+	swap := *line.Reviewer
+	if !slices.Contains(reviewers, swap.Old) {
+		return fmt.Errorf("decision %s has no reviewer %q; its reviewers are %v", decision.ID, swap.Old, reviewers)
+	}
+	if slices.Contains(reviewers, swap.New) {
+		return fmt.Errorf("%s already reviews decision %s", swap.New, decision.ID)
+	}
+	if err := model(swap.New, "review"); err != nil {
+		return err
+	}
+	if family(swap.New) == family(builder) {
+		return fmt.Errorf("%s is in the %s family, as the builder %s is; a reviewer must be from another family", swap.New, family(builder), builder)
+	}
+	for _, reviewer := range reviewers {
+		if reviewer != swap.Old && family(reviewer) == family(swap.New) {
+			return fmt.Errorf("%s is in the %s family, as reviewer %s is; each reviewer must be from its own family", swap.New, family(reviewer), reviewer)
+		}
+	}
+	return nil
+}
+
+// AppendOverride appends an override line for the project's decision and
+// returns the decision with it folded in. It refuses an unknown decision id,
+// another project's decision, and an override checkOverride refuses against
+// the decision's current picks. The log stays locked from the read to the
+// write, so two overrides are each checked against the other.
+func AppendOverride(path, project string, cfg Config, override OverrideRecord, now time.Time) (Record, error) {
+	override.Record = "override"
+	override.RecordedAt = now
+	var folded Record
+	err := withLog(path, appendLog, syscall.LOCK_EX, func(file *os.File) error {
+		decision, err := foldDecision(file, path, project, override.Decision)
+		if err != nil {
+			return err
+		}
+		if err := checkOverride(cfg, decision, override); err != nil {
+			return err
+		}
+		if err := appendLine(file, override); err != nil {
+			return fmt.Errorf("appending the override to the decision log: %w", err)
+		}
+		decision.applyOverride(override)
+		folded = decision
+		return nil
+	})
+	return folded, notFoundIfMissing(err, path, override.Decision)
 }
 
 // ReadLog returns the whole log, read under a shared lock so it never ends in
