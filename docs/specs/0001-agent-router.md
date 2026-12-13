@@ -20,6 +20,7 @@ Read on 2026-12-13. The design follows these findings:
 - Decide once per task and keep the decision. Asking again partway through predicted failure no better than chance.
 - An automated loop that rewrote the routing question from per-task results overfit. Changes need a person and a held-out check.
 - No source measured cross-family review or two models writing a spec together.
+- TypeSafe's own guidance for Jev (its docs and agent skill, read 2026-12-13): Jev makes narrow judgments and code makes the decision, written as a truth table that gives every combination of answers an outcome. Ask one judgment per question. A Choice always picks an option, so pair it with a Noul that asks whether any option fits. Act on a Choice by the chosen option's probability, not its confidence. Read a Noul as yes at 0.7 and no at 0.3, and give the band between its own outcome. Jev can lean toward the first Choice option, so check with the options reversed. Retry 429 and 529 with backoff, and never read a failed call as an answer.
 
 ## Decided
 
@@ -40,12 +41,12 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 
 - Two models writing and refining a spec before a part is built.
 - Handing a stuck worker to a stronger model (the LoopRoute pattern, [arXiv 2611.25363](https://arxiv.org/abs/2611.25363)).
-- Targeted shadow runs on close calls, such as parts with change-kind confidence between 0.6 and 0.7. Nobody has measured this, and it would skew the replay matrix unless the eval keeps those runs apart. The first retro decides.
+- Targeted shadow runs on close calls, such as parts with change-kind probability between 0.6 and 0.7. Nobody has measured this, and it would skew the replay matrix unless the eval keeps those runs apart. The first retro decides.
 
 ### Pieces
 
 - This repo, `ConnerTechnology/agent-router`, private, holds:
-  - `route`, a Go command. It takes a part's short description, asks Jev, applies the routing file and its fallback, prints the builder and reviewers, and appends the decision to the log. Other subcommands record outcomes and compute the eval.
+  - `route`, a Go command. `route decide` takes a part's short description, asks Jev, applies the routing file and its fallback, prints the builder and reviewers, and appends the decision to the log. `route eval` checks Jev's answers against the answer key (see "Checking the questions"). Other subcommands will record outcomes and compute the outcome eval for the retro.
   - The global routing file, edited by hand.
   - A skill for the lead: how to split work, call `route`, dispatch each part, send it for review, record the outcome, track progress in GitHub, and release.
   - A retro skill: runs the eval, reads Entire transcripts of failed parts, and recommends a change to the routing file or none.
@@ -55,12 +56,25 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 
 ### Routing
 
-- Jev (TypeSafe) answers two questions per part in one call:
-  - **Change kind** (choice): adds something that follows an existing pattern; rename, move or refactor with no behavior change; changes behavior in one place; changes behavior in several places that must all match.
-  - **Risk** (score): low, medium, high. Risk is about the cost of a mistake: regressions, broken compatibility, security, data loss.
-- The state sent to Jev is the part's short description only. No repo text, no spec.
-- Below 0.6 confidence on change kind, the part goes to the fallback model.
-- Below 0.6 confidence on risk, the part counts as high risk. The log marks these parts. A high rate means the risk descriptions need rewording, not a lower bar.
+- Jev (TypeSafe) gets one request per part. The state is `{"part": {"description": "<the part's short description>"}}`: no repo text, no spec. Every question names `part.description` in backticks. The request asks:
+  - **Change kind** (Choice): adds something new; changes the code without changing what the software does, including work on tests and build checks only; changes how one existing feature, command or rule behaves; changes existing behavior in several places that must change together.
+  - **A kind fits** (Noul, the Choice's companion): the part is one piece of work on code or configuration, not documents only and not a list of unrelated fixes.
+  - **Hazards** (one Noul each): a mistake could lose or wrongly record stored data (`stored_data`); it handles secrets, credentials, authentication or permissions (`security`); it changes something other code, systems or users depend on (`shared_interface`); its result is not seen right away, such as a saved value or a setting that matters only after a restart (`hard_to_notice`); a mistake would be hard to undo (`hard_to_undo`).
+  - **Existing behavior** (Noul): the part changes what something that already exists does for its users.
+- Jev answers; code decides. A Noul at 0.7 or more reads yes, under 0.3 reads no, and between is unsettled. These are TypeSafe's starting thresholds.
+- Builder: the change kind's builder, only when "a kind fits" is a yes and the chosen kind's probability is at least 0.6. Otherwise the fallback, with the reason in the log: `no_kind_fits` (a no), `kind_unsure` (unsettled, or the kind under 0.6), or `jev_error`. Confidence is not used: for a Choice it is a rescaling of the top probability.
+- Risk, with every combination covered:
+
+  | Hazards | Existing behavior | Risk |
+  |---|---|---|
+  | any hazard yes | any | high |
+  | no hazard yes, any unsettled | any | medium |
+  | every hazard no | 0.3 or more | medium |
+  | every hazard no | under 0.3 | low |
+  | Jev failed | | high |
+
+- Jev failures: a 429 (rate limit) or 529 (overloaded) is retried with exponential backoff from 250 ms, following `retry-after` when the response has one, for up to 4 attempts within the 10-second timeout. Any other failure, or running out of attempts or time, is a Jev error: the part gets the fallback and counts as high risk.
+- Every question, option, criterion and threshold lives in the routing file, so one file holds everything to review.
 - Starting table:
 
   | Change kind | Builder |
@@ -69,7 +83,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
   | Rename, move or refactor | `gpt-6.2-sol` |
   | Changes behavior in one place | `gpt-6.3-astra` |
   | Changes behavior in several places | Claude Opus 5.5 |
-  | Fallback (confidence under 0.6) | Claude Opus 5.5 |
+  | Fallback (no kind fits, kind unsure, or Jev failed) | Claude Opus 5.5 |
 
   Sol builds refactors because the project's tests grade a refactor well, which makes it the safe place to try another family. Sonnet is the alternative there.
 - Reviewers come from a family other than the builder's. Low risk: none. Medium: one, the strongest model of another family. High: two, one from each other family.
@@ -78,6 +92,14 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 - The lead may override a route, only with a reason: `route override <id> --builder <model> --reason "<why>"`. The log keeps both the router's pick and the lead's, and the retro compares how each did.
 - When an account hits its usage limit, its work goes to the Claude model for the same change kind, and the log records why.
 - One global routing file lives in this repo. A project can add an override file in its own repo that changes only what differs. The eval reports per project, so an override is added only when the data shows a difference.
+
+### Checking the questions
+
+- `eval/labels.jsonl` is the answer key Thomas approved: 30 past part descriptions from Star Railroad, ctdev and nixos-config, each with the change kind a person would give it (`none` when no kind fits), the risk, and why.
+- A fixed rule splits it: rows whose id is divisible by 3 (10 rows) are held out, and the other 20 are the tuning set. Wording is tuned on the 20 only. The held-out rows run once, at the end of a tuning round, and that run is reported as it is. A change made after seeing held-out results is reported as such.
+- `route eval --labels eval/labels.jsonl [--set tune|holdout|all] [--runs N] [--reverse-kinds]` asks Jev about each row with exactly the production questions. It prints each row's expected and routed change kind and risk, with the kind probabilities, "a kind fits" and every hazard. The summary gives kind accuracy, risk accuracy and, listed separately, risk under-calls: a label higher than the routing, the costly mistake. `--reverse-kinds` sends the change-kind options in reverse order, to check the first-option lean. `route eval` never writes the decision log.
+- Tuning follows TypeSafe's rules. Change a wording only to make a definition clearer, never to get a particular row right. No criteria that name a test item, no clause per failing row, no thresholds fitted to rows. Compare wording variants as separate questions in one request over the same state, and read individual answers, not only totals. A row that stays wrong after a clear wording stays wrong.
+- First round (2026-12-13, routing file v0.2.0, `jev-1.14.0`). Tuning set, 3 runs: kind 46/60, risk 33/60, no under-calls; with the options reversed, kind 45/60, risk 33/60. Held-out set, one run: kind 7/10, risk 6/10, one under-call (row 3).
 
 ### Outcomes and eval
 
@@ -126,15 +148,18 @@ One JSON line per part, appended by `route decide` and completed by `route outco
   "jev": {
     "model": "jev-1.14.0",
     "kind": "additive",
-    "kind_probabilities": {"additive": 0.81, "refactor": 0.04, "behavior_one": 0.11, "behavior_many": 0.04},
-    "kind_confidence": 0.81,
-    "risk": "low",
-    "risk_probabilities": {"low": 0.70, "medium": 0.25, "high": 0.05},
+    "kind_probabilities": {"additive": 0.97, "refactor": 0.01, "behavior_one": 0.01, "behavior_many": 0.01},
+    "kind_confidence": 0.96,
+    "fits": 0.95,
+    "hazards": {"stored_data": 0.10, "security": 0.04, "shared_interface": 0.20, "hard_to_notice": 0.35, "hard_to_undo": 0.08},
+    "existing_behavior": 0.09,
     "latency_ms": 240
   },
-  "routing_file": "global@v0.1.0",
+  "routing_file": "global@v0.2.0",
   "builder": "claude-sonnet-5-5",
   "effort": "medium",
+  "risk": "medium",
+  "risk_fallback": null,
   "override": null,
   "reviewers": [],
   "fallback": null,
@@ -150,18 +175,18 @@ One JSON line per part, appended by `route decide` and completed by `route outco
 }
 ```
 
-`fallback` names why the builder differs from the table: `low_confidence`, `usage_limit`, or null. `override` holds the lead's pick and reason when it overrode the route, with `builder` still the router's pick.
+`jev` holds every answer Jev gave, and the model version that answered. `kind_confidence` is logged for the retro and never used for routing. `fallback` names why the builder differs from the table: `no_kind_fits`, `kind_unsure`, `jev_error`, `usage_limit`, or null. `risk_fallback` is `jev_error` when the risk did not come from Jev's answers, and null otherwise. `override` holds the lead's pick and reason when it overrode the route, with `builder` still the router's pick.
 
 ### Routing file
 
-TOML. It holds the change kinds with the text Jev reads for each, the builder per kind, the fallback model and threshold, the reviewer rules, and the shadow-run rate. A project override uses the same keys in a file at its repo root. A retro's recommended change is a PR to this file, so Thomas's approval is the merge.
+TOML. It holds every question Jev is asked, with its instructions, options and true and false criteria; the thresholds that read the answers; the builder per kind; the fallback model; the reviewer rules; and the shadow-run rate. Loading it rejects unknown keys, a hazard the code does not know, a missing criterion, and a question that does not name `part.description`. A project override uses the same keys in a file at its repo root. A retro's recommended change is a PR to this file, so Thomas's approval is the merge.
 
 ## Verify before relying on it
 
 - Entire's hooks fire for headless `codex exec` and `agy -p`.
 - A separate branch in an Entire checkpoint repo does not disturb Entire's own storage. If it does, the log goes to a sibling private repo per project.
 - `codex exec` and `agy -p` report a usage-limit error in a form `route` can detect.
-- Jev returns the documented shape for these two questions, at the latency the docs claim, with the key from sops-nix.
+- Jev returns the documented shape for these questions, at the latency the docs claim, with the key from sops-nix.
 
 ## Build order
 
