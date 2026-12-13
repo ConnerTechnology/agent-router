@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -99,16 +100,50 @@ func AppendRecord(path string, record *Record, now time.Time) error {
 	})
 }
 
-// FindDecision returns the decision with this id from the log.
+// FindDecision returns the decision with this id from the log, with its
+// outcome lines and run records folded in.
 func FindDecision(path, id string) (Record, error) {
-	var found *Record
+	var found Record
 	err := withLog(path, syscall.LOCK_SH, func(file *os.File) error {
-		return eachLine(file, func(line []byte) {
+		var err error
+		found, err = foldDecision(file, path, id)
+		return err
+	})
+	return found, err
+}
+
+// foldDecision reads the decision with this id from the log. Its outcome is
+// the decision line's, then each outcome line for it in order, a later line
+// setting only the fields it has. Its entire_sessions gains the session ids of
+// its run records, in run order, each once.
+func foldDecision(file *os.File, path, id string) (Record, error) {
+	var found *Record
+	var outcomes []OutcomeRecord
+	var sessions []string
+	err := eachLine(file, func(line []byte) {
+		var kind struct {
+			Record string `json:"record"`
+		}
+		if json.Unmarshal(line, &kind) != nil {
+			return
+		}
+		switch kind.Record {
+		case "":
 			var record Record
 			if found == nil && json.Unmarshal(line, &record) == nil && record.ID == id {
 				found = &record
 			}
-		})
+		case "outcome":
+			var outcome OutcomeRecord
+			if json.Unmarshal(line, &outcome) == nil && outcome.Decision == id {
+				outcomes = append(outcomes, outcome)
+			}
+		case "run":
+			var run RunRecord
+			if json.Unmarshal(line, &run) == nil && run.Decision == id {
+				sessions = append(sessions, run.SessionID)
+			}
+		}
 	})
 	if err != nil {
 		return Record{}, fmt.Errorf("%s: %w", path, err)
@@ -116,7 +151,78 @@ func FindDecision(path, id string) (Record, error) {
 	if found == nil {
 		return Record{}, fmt.Errorf("no decision %q in %s", id, path)
 	}
+	for _, outcome := range outcomes {
+		found.Outcome.apply(outcome)
+	}
+	if found.EntireSessions == nil {
+		found.EntireSessions = []string{}
+	}
+	for _, session := range sessions {
+		if session != "" && !slices.Contains(found.EntireSessions, session) {
+			found.EntireSessions = append(found.EntireSessions, session)
+		}
+	}
 	return *found, nil
+}
+
+// OutcomeRecord is the log line `route outcome` appends. It has no id of its
+// own; Decision links it to the decision it records. A field left nil was not
+// given and is left out of the line, so it keeps the value an earlier outcome
+// line set.
+type OutcomeRecord struct {
+	Record           string    `json:"record"` // always "outcome"
+	Decision         string    `json:"decision"`
+	ChecksPassed     *bool     `json:"checks_passed,omitempty"`
+	FixRounds        *int      `json:"fix_rounds,omitempty"`
+	RedoneBy         *string   `json:"redone_by,omitempty"`
+	ReworkAfterMerge *bool     `json:"rework_after_merge,omitempty"`
+	RecordedAt       time.Time `json:"recorded_at"`
+}
+
+func (inst *Outcome) apply(line OutcomeRecord) {
+	if line.ChecksPassed != nil {
+		inst.ChecksPassed = line.ChecksPassed
+	}
+	if line.FixRounds != nil {
+		inst.FixRounds = line.FixRounds
+	}
+	if line.RedoneBy != nil {
+		inst.RedoneBy = line.RedoneBy
+	}
+	if line.ReworkAfterMerge != nil {
+		inst.ReworkAfterMerge = line.ReworkAfterMerge
+	}
+}
+
+// AppendOutcome appends an outcome line for a decision and returns the
+// decision with it folded in. It refuses an unknown decision id and a negative
+// fix-rounds, and a line that would leave the decision without both
+// checks_passed and fix_rounds, which only a first outcome can do. The log
+// stays locked from the read to the write, so two outcomes for one decision
+// cannot both pass as its first.
+func AppendOutcome(path string, outcome OutcomeRecord, now time.Time) (Record, error) {
+	outcome.Record = "outcome"
+	outcome.RecordedAt = now
+	if outcome.FixRounds != nil && *outcome.FixRounds < 0 {
+		return Record{}, fmt.Errorf("fix rounds %d: must be 0 or more", *outcome.FixRounds)
+	}
+	var folded Record
+	err := withLog(path, syscall.LOCK_EX, func(file *os.File) error {
+		decision, err := foldDecision(file, path, outcome.Decision)
+		if err != nil {
+			return err
+		}
+		decision.Outcome.apply(outcome)
+		if decision.Outcome.ChecksPassed == nil || decision.Outcome.FixRounds == nil {
+			return fmt.Errorf("decision %s has no outcome yet: its first outcome needs both --checks-passed and --fix-rounds", outcome.Decision)
+		}
+		if err := appendLine(file, outcome); err != nil {
+			return fmt.Errorf("appending the outcome to the decision log: %w", err)
+		}
+		folded = decision
+		return nil
+	})
+	return folded, err
 }
 
 // ReadLog returns the whole log, read under a shared lock so it never ends in
