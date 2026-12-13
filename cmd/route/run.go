@@ -136,6 +136,12 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 			status = router.RunUsageLimit
 		}
 	}
+	// The CLI's own output may look like success (an empty reply, an agy run
+	// with denied actions), so the run file ends with why route failed it.
+	failure := firstLine(worker.result.Error, worker.stderr)
+	if status == router.RunFailed {
+		fmt.Fprintf(runFile, "\nroute: run failed: %s\n", failure)
+	}
 	record := router.RunRecord{
 		Decision:  *id,
 		Role:      router.Role(*role),
@@ -153,7 +159,7 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 		return fmt.Errorf("appending the run to the decision log: %w", err)
 	}
 
-	if worker.result.Final != "" {
+	if strings.TrimSpace(worker.result.Final) != "" {
 		fmt.Fprintln(stdout, worker.result.Final)
 	}
 	switch status {
@@ -164,7 +170,7 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 	case router.RunUsageLimit:
 		return exitError{ExitUsageLimit, fmt.Errorf("%s is at its account's usage limit; re-route to the Claude model for this change kind. Full output: %s", model, runFile.Name())}
 	case router.RunFailed:
-		return fmt.Errorf("%s %s failed (exit %d): %s. Full output: %s", model, *role, worker.exitCode, firstLine(worker.result.Error, worker.stderr), runFile.Name())
+		return fmt.Errorf("%s %s failed (exit %d): %s. Full output: %s", model, *role, worker.exitCode, failure, runFile.Name())
 	}
 	return nil
 }

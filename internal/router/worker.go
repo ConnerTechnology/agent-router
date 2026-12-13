@@ -45,21 +45,56 @@ type WorkerResult struct {
 }
 
 // ParseOutput reads a finished run's stdout in the family's output format:
-// Claude's stream-json, Codex's --json events, or agy's json result.
+// Claude's stream-json, Codex's --json events, or agy's json result. A run
+// with no final reply has failed, whatever the CLI says, since a worker's
+// reply is its work.
 func ParseOutput(family Family, stdout []byte) WorkerResult {
 	var r WorkerResult
 	if family == Google {
-		var out struct {
-			ConversationID string `json:"conversation_id"`
-			Status         string `json:"status"`
-			Response       string `json:"response"`
-			Error          string `json:"error"`
-		}
-		if json.Unmarshal(bytes.TrimSpace(stdout), &out) != nil {
-			return WorkerResult{Failed: true, Error: "agy printed no json result"}
-		}
-		return WorkerResult{SessionID: out.ConversationID, Final: out.Response, Failed: out.Status == "ERROR" || out.Error != "", Error: out.Error}
+		r = readAgy(stdout)
+	} else {
+		r = readEvents(family, stdout)
 	}
+	if !r.Failed && strings.TrimSpace(r.Final) == "" {
+		r.Failed, r.Error = true, "the worker gave no final reply"
+	}
+	return r
+}
+
+// readAgy reads agy's json result. agy reports SUCCESS even when its
+// headless mode denied a tool the worker needed, so any denied action fails
+// the run.
+func readAgy(stdout []byte) WorkerResult {
+	var out struct {
+		ConversationID string `json:"conversation_id"`
+		Status         string `json:"status"`
+		Response       string `json:"response"`
+		Error          string `json:"error"`
+		DeniedActions  []struct {
+			Action      string `json:"action"`
+			DisplayName string `json:"display_name"`
+		} `json:"denied_actions"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(stdout), &out) != nil {
+		return WorkerResult{Failed: true, Error: "agy printed no json result"}
+	}
+	r := WorkerResult{SessionID: out.ConversationID, Final: out.Response, Failed: out.Status == "ERROR" || out.Error != "", Error: out.Error}
+	if len(out.DeniedActions) > 0 {
+		names := make([]string, len(out.DeniedActions))
+		for i, denied := range out.DeniedActions {
+			names[i] = denied.Action
+			if denied.DisplayName != "" {
+				names[i] = denied.DisplayName + " (" + denied.Action + ")"
+			}
+		}
+		r.Failed, r.Error = true, joinError(r.Error, "agy denied the worker these actions: "+strings.Join(names, ", "))
+	}
+	return r
+}
+
+// readEvents reads Claude's or Codex's stream of json events.
+func readEvents(family Family, stdout []byte) WorkerResult {
+	var r WorkerResult
 	sawResult := false
 	for line := range bytes.Lines(stdout) {
 		var event map[string]json.RawMessage

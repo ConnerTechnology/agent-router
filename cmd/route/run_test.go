@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,9 +14,11 @@ import (
 
 // fakeCLIs puts claude, codex and agy on PATH. Each records its arguments,
 // working directory and PSTACK_SESSION_HOOK, then prints what the real CLI
-// prints for FAKE_MODE: ok, fail, usage_limit, auth (claude and agy), or
-// (claude only) pstack, where
-// the session loads pstack and would then run for a while.
+// prints for FAKE_MODE: ok, fail, usage_limit, auth (claude and agy), empty
+// (a successful run with an empty or blank final reply), denied (agy only:
+// SUCCESS with denied_actions, as its headless mode reports a refused
+// command), or (claude only) pstack, where the session loads pstack and would
+// then run for a while.
 const fakeCLI = `#!/bin/sh
 name=$(basename "$0")
 printf '%s\0' "$@" > "$FAKE_DIR/$name.args"
@@ -62,6 +65,16 @@ claude:auth)
 agy:usage_limit)
   echo '{"conversation_id":"","status":"ERROR","response":"","error":"You'"'"'ve reached your quota limit. Resets tomorrow."}'
   exit 1 ;;
+claude:empty)
+  echo '{"type":"system","subtype":"init","session_id":"claude-session-6","plugins":[]}'
+  echo '{"type":"result","subtype":"success","is_error":false,"result":" \n","session_id":"claude-session-6"}' ;;
+codex:empty)
+  echo '{"type":"thread.started","thread_id":"codex-thread-3"}'
+  echo '{"type":"turn.completed","usage":{}}' ;;
+agy:empty)
+  echo '{"conversation_id":"agy-conv-2","status":"SUCCESS","response":"","error":""}' ;;
+agy:denied)
+  echo '{"conversation_id":"agy-conv-3","status":"SUCCESS","response":"I could not read the diff.","error":"","denied_actions":[{"action":"command","display_name":"Bash"}]}' ;;
 *)
   echo "fake $name: no output for mode $FAKE_MODE" >&2
   exit 9 ;;
@@ -228,6 +241,19 @@ func TestReviewersAreReadOnly(t *testing.T) {
 	if !has(agy, "--model", "gemini-4-neon-high", "--add-dir", e.project) || !has(agy, "--mode", "plan") || !has(agy, "--output-format", "json") {
 		t.Errorf("agy reviewer args %q, want neon in plan mode with json output", agy)
 	}
+	if i := slices.Index(agy, "--settings"); i < 0 || i+1 >= len(agy) {
+		t.Errorf("agy reviewer args %q lack --settings", agy)
+	} else {
+		var settings struct {
+			Permissions struct {
+				Allow []string `json:"allow"`
+			} `json:"permissions"`
+		}
+		want := []string{"command(git diff)", "command(git log)", "command(git show)", "command(git status)"}
+		if err := json.Unmarshal([]byte(agy[i+1]), &settings); err != nil || !slices.Equal(settings.Permissions.Allow, want) {
+			t.Errorf("agy --settings %s (%v), want permissions.allow %q", agy[i+1], err, want)
+		}
+	}
 
 	// A Claude reviewer: Astra builds a behavior_one part at medium risk.
 	id = e.decision(t, "behavior_one", mediumAdditive)
@@ -350,6 +376,66 @@ func TestFailedRunExitsNonzeroAndIsNotAUsageLimit(t *testing.T) {
 			t.Errorf("%s status %v, want failed", record["model"], record["status"])
 		}
 	}
+}
+
+// assertFailedRun checks that err is a plain failure (exit 1) and that the
+// last run record is failed, with both the error and the run file holding
+// every one of want.
+func assertFailedRun(t *testing.T, e *runEnv, name string, err error, want ...string) {
+	t.Helper()
+	var exit exitError
+	if err == nil || errors.As(err, &exit) {
+		t.Errorf("%s: err %v, want a plain failure (exit 1)", name, err)
+		return
+	}
+	runs := e.runRecords(t)
+	if len(runs) == 0 {
+		t.Fatalf("%s: no run record", name)
+	}
+	last := runs[len(runs)-1]
+	if last["status"] != "failed" {
+		t.Errorf("%s: status %v, want failed", name, last["status"])
+	}
+	output, readErr := os.ReadFile(last["run_file"].(string))
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	_, line, _ := strings.Cut(string(output), "\nroute: run failed: ")
+	for _, text := range want {
+		if !strings.Contains(err.Error(), text) {
+			t.Errorf("%s: err %q lacks %q", name, err, text)
+		}
+		if !strings.Contains(line, text) {
+			t.Errorf("%s: run file %q lacks route's failure line with %q", name, output, text)
+		}
+	}
+}
+
+func TestEmptyFinalReplyFailsTheRun(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "empty")
+	sonnet := e.decision(t, "additive", mediumAdditive)
+	sol := e.decision(t, "refactor", nil)
+	opus := e.decision(t, "additive", highRisk)
+	for name, args := range map[string][]string{
+		"claude": {"--id", sonnet, "--role", "build"},
+		"codex":  {"--id", sol, "--role", "build"},
+		"agy":    {"--id", opus, "--role", "review", "--reviewer", "gemini-4-neon-high"},
+	} {
+		out, err := e.run(t, args...)
+		if out != "" {
+			t.Errorf("%s: stdout %q, want nothing", name, out)
+		}
+		assertFailedRun(t, e, name, err, "no final reply")
+	}
+}
+
+func TestAgyRunWithDeniedActionsFails(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "denied")
+	id := e.decision(t, "additive", highRisk)
+	_, err := e.run(t, "--id", id, "--role", "review", "--reviewer", "gemini-4-neon-high")
+	assertFailedRun(t, e, "agy", err, "denied", "Bash (command)")
 }
 
 func TestClaudeWorkerThatLoadsPstackIsStopped(t *testing.T) {
