@@ -53,11 +53,12 @@ Create a missing label with `gh label create`. Use `kind:none` when Jev's answer
 ```sh
 route override --project <repo> --id <id> --builder <model> --reason "<why>"
 route override --project <repo> --id <id> --reviewer <old model>=<new model> --reason "<why>"
+route override --project <repo> --id <id> --reviewer <old model>=none --reason "<why>"
 ```
 
-Each call changes one pick: the builder, or one reviewer. Override only when you know something Jev cannot see from one sentence, for example the builder has already failed on this code in this project, or when a pick cannot run (see "When `route run` fails"). "I prefer Opus" is not a reason. The log keeps both picks, so the retro can compare them, and `route run` starts only the current ones. Note the override on the sub-issue.
+One call can set `--builder` and any number of `--reviewer` flags together; they apply at once and write one line. `=none` drops a reviewer. Override only when you know something Jev cannot see from one sentence, for example the builder has already failed on this code in this project, or when a pick cannot run (see "When `route run` fails"). "I prefer Opus" is not a reason. The log keeps both picks, so the retro can compare them, and `route run` starts only the current ones. Note the override on the sub-issue.
 
-Reviewers stay in families other than the builder's and each other's, and `route override` refuses anything else. To move the builder into a reviewer's family, replace that reviewer first, then the builder.
+Reviewers stay in families other than the builder's and each other's, and `route override` refuses a call that would leave anything else, writing nothing. It checks the picks after the whole call, so to move the builder into a reviewer's family, move that reviewer out in the same call: `--builder X --reviewer X=<model from the old builder's family>`.
 
 ## 4. Build
 
@@ -87,14 +88,14 @@ It prints the builder's final message. The full output is in the run file it nam
 | Exit | Meaning | Do |
 |---|---|---|
 | 1 | The worker failed or printed no result | Read the run file. Fix the brief or the environment and run again. Do not count it as a fix round. |
-| 3 | The model's account is at its usage limit | Builder: `route override --project <repo> --id <id> --builder <Claude model> --reason "usage_limit: <model>"`, with the Claude model for the kind (Sonnet for `additive` and `refactor`, Opus for `behavior_one` and `behavior_many`). Reviewer: `route override --project <repo> --id <id> --reviewer <model>=<new model> --reason "usage_limit: <model>"`, with a new model from a family that is neither the builder's nor another reviewer's. Then run the new pick. |
+| 3 | The model's account is at its usage limit | Builder: `route override --project <repo> --id <id> --builder <Claude model> --reason "usage_limit: <model>"`, with the Claude model for the kind (Sonnet for `additive` and `refactor`, Opus for `behavior_one` and `behavior_many`). If the builder must leave its family and a reviewer holds the family it moves to, move both in one call: `route override --project <repo> --id <id> --builder X --reviewer X=<model from the old builder's family> --reason "usage_limit: <model>"`. Reviewer: if a family is free (neither the builder's nor another reviewer's), replace it with a model from that family: `--reviewer <model>=<new model> --reason "usage_limit: <model>"`. If no family is free, drop it and say so: `--reviewer <model>=none --reason "usage_limit: <model>; no free family"`. Then run the new picks. |
 | 4 | A Claude worker loaded pstack or another lead-only plugin | The machine's settings are wrong. Stop and tell Thomas; don't work around it. |
-| 5 | The CLI is not signed in | Tell Thomas which CLI to sign in. Meanwhile, override as for exit 3 with reason `auth_failed: <cli>`, for example `route override --project <repo> --id <id> --reviewer gemini-4-neon-high=<new model> --reason "auth_failed: agy"`. |
+| 5 | The CLI is not signed in | Tell Thomas which CLI to sign in. Meanwhile, override as for exit 3 with reason `auth_failed: <cli>`: replace a reviewer with a model from a free family if one exists, for example `route override --project <repo> --id <id> --reviewer gemini-4-neon-high=<new model> --reason "auth_failed: agy"`, otherwise drop it: `--reviewer gemini-4-neon-high=none --reason "auth_failed: agy; no free family"`. For the builder, use the one-call form from exit 3 when it must move into a reviewer's family. |
 
 ## 5. Check and review
 
 1. Run the project's checks yourself in the worktree. A failure goes back to the builder as a fix round (step 6).
-2. For each reviewer in the decision (the `override.reviewers` when you overrode one), write a review brief: the part's description, the diff range (`git diff origin/main...HEAD`), the checks you ran and their result, and what to look for: bugs, missed cases, breaking changes, security. Ask for findings ranked most severe first, each with a concrete failing case, and nothing else. Reviewers can read but not change anything.
+2. For each reviewer in the decision (the `override.reviewers` when you overrode or dropped one), write a review brief: the part's description, the diff range (`git diff origin/main...HEAD`), the checks you ran and their result, and what to look for: bugs, missed cases, breaking changes, security. Ask for findings ranked most severe first, each with a concrete failing case, and nothing else. Reviewers can read but not change anything.
 
    ```sh
    route run --id <id> --role review --reviewer <model> --dir <worktree> --prompt-file <review brief>

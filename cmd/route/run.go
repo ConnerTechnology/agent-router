@@ -224,11 +224,20 @@ func pick(decision router.Record, role router.Role, reviewer string) (string, er
 	}
 	reviewers := decision.CurrentReviewers()
 	if !slices.Contains(reviewers, reviewer) {
-		replaced := ""
-		if slices.Contains(decision.Reviewers, reviewer) {
-			replaced = " (an override replaced it)"
+		// The last override that named it says what became of it.
+		removed := ""
+		if decision.Override != nil {
+			for _, change := range decision.Override.Changes {
+				for _, swap := range change.Reviewers {
+					if swap.Old == reviewer && swap.New == nil {
+						removed = " (an override dropped it)"
+					} else if swap.Old == reviewer {
+						removed = " (an override replaced it)"
+					}
+				}
+			}
 		}
-		return "", fmt.Errorf("decision %s has no reviewer %q%s; its reviewers are %v", decision.ID, reviewer, replaced, reviewers)
+		return "", fmt.Errorf("decision %s has no reviewer %q%s; its reviewers are %v", decision.ID, reviewer, removed, reviewers)
 	}
 	return reviewer, nil
 }
