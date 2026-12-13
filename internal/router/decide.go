@@ -96,7 +96,7 @@ func (t Thresholds) risk(a Answer) Risk {
 // reviewersFor walks the reviewers list, strongest first, and takes up to n
 // models whose family is neither the builder's nor one already taken.
 func (inst Config) reviewersFor(builder string, n int) []string {
-	taken := []string{inst.Models[builder].Family}
+	taken := []Family{inst.Models[builder].Family}
 	reviewers := []string{}
 	for _, name := range inst.Reviewers {
 		if len(reviewers) == n {

@@ -21,11 +21,16 @@ import (
 
 const usage = `usage:
   route decide --project <repo dir> --part "<short description>" [--feature-issue N] [--part-issue N]
-  route eval --labels <labels.jsonl> [--set tune|holdout|all] [--runs N] [--reverse-kinds]`
+  route eval --labels <labels.jsonl> [--set tune|holdout|all] [--runs N] [--reverse-kinds]
+  route run --id <decision id> --role build|review [--reviewer <model>] --dir <worktree> --prompt-file <file>`
 
 func main() {
 	if err := run(context.Background(), os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "route:", err)
+		var exit exitError
+		if errors.As(err, &exit) {
+			os.Exit(exit.code)
+		}
 		os.Exit(1)
 	}
 }
@@ -39,6 +44,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		return decide(ctx, args[1:], stdout)
 	case "eval":
 		return eval(ctx, args[1:], stdout)
+	case "run":
+		return runWorker(ctx, args[1:], stdout)
 	}
 	return errors.New(usage)
 }
