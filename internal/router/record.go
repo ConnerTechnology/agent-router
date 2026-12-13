@@ -82,6 +82,94 @@ func LogPath(project string) (string, error) {
 // log as one line. The log is locked while it is read and written, so two
 // `route decide` runs never get the same id.
 func AppendRecord(path string, record *Record, now time.Time) error {
+	return withLog(path, syscall.LOCK_EX, func(file *os.File) error {
+		day := now.Format("2006-01-02")
+		sameDay := 0
+		if err := eachLine(file, func(line []byte) {
+			var existing struct{ ID string }
+			if json.Unmarshal(line, &existing) == nil && strings.HasPrefix(existing.ID, day+"-") {
+				sameDay++
+			}
+		}); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		record.ID = fmt.Sprintf("%s-%04d", day, sameDay+1)
+		return appendLine(file, record)
+	})
+}
+
+// FindDecision returns the decision with this id from the log.
+func FindDecision(path, id string) (Record, error) {
+	var found *Record
+	err := withLog(path, syscall.LOCK_SH, func(file *os.File) error {
+		return eachLine(file, func(line []byte) {
+			var record Record
+			if found == nil && json.Unmarshal(line, &record) == nil && record.ID == id {
+				found = &record
+			}
+		})
+	})
+	if err != nil {
+		return Record{}, fmt.Errorf("%s: %w", path, err)
+	}
+	if found == nil {
+		return Record{}, fmt.Errorf("no decision %q in %s", id, path)
+	}
+	return *found, nil
+}
+
+// Role is what a worker does for a decision.
+type Role string
+
+const (
+	Build  Role = "build"
+	Review Role = "review"
+)
+
+// RunStatus is how a worker run ended.
+type RunStatus string
+
+const (
+	RunOK RunStatus = "ok"
+	// RunFailed: the CLI exited nonzero or reported an error.
+	RunFailed RunStatus = "failed"
+	// RunUsageLimit: the model's account is at its usage limit. The lead
+	// re-routes to the Claude model for the same change kind.
+	RunUsageLimit RunStatus = "usage_limit"
+	// RunAuthFailed: the CLI is not signed in. Someone has to sign it in.
+	RunAuthFailed RunStatus = "auth_failed"
+	// RunForbiddenPlugin: the worker's session loaded a plugin workers must
+	// not have, such as pstack, and route stopped it.
+	RunForbiddenPlugin RunStatus = "forbidden_plugin"
+)
+
+// RunRecord is the log line `route run` appends for each worker run. It has no
+// id of its own; Decision links it to the decision it ran for.
+type RunRecord struct {
+	Record    string    `json:"record"` // always "run"
+	Decision  string    `json:"decision"`
+	Role      Role      `json:"role"`
+	Model     string    `json:"model"`
+	Effort    string    `json:"effort"`
+	Dir       string    `json:"dir"`
+	StartedAt time.Time `json:"started_at"`
+	EndedAt   time.Time `json:"ended_at"`
+	Status    RunStatus `json:"status"`
+	// ExitCode is the CLI's own exit code, -1 when route stopped it.
+	ExitCode int `json:"exit_code"`
+	// SessionID is the CLI's session, thread or conversation id, empty when
+	// it reported none.
+	SessionID string `json:"session_id"`
+	RunFile   string `json:"run_file"`
+}
+
+// AppendRun appends a run record to the log.
+func AppendRun(path string, run RunRecord) error {
+	run.Record = "run"
+	return withLog(path, syscall.LOCK_EX, func(file *os.File) error { return appendLine(file, run) })
+}
+
+func withLog(path string, lock int, fn func(*os.File) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -90,26 +178,23 @@ func AppendRecord(path string, record *Record, now time.Time) error {
 		return err
 	}
 	defer file.Close()
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+	if err := syscall.Flock(int(file.Fd()), lock); err != nil {
 		return err
 	}
+	return fn(file)
+}
 
-	day := now.Format("2006-01-02")
-	sameDay := 0
+func eachLine(file *os.File, fn func([]byte)) error {
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(nil, 1<<20)
 	for scanner.Scan() {
-		var existing struct{ ID string }
-		if json.Unmarshal(scanner.Bytes(), &existing) == nil && strings.HasPrefix(existing.ID, day+"-") {
-			sameDay++
-		}
+		fn(scanner.Bytes())
 	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	record.ID = fmt.Sprintf("%s-%04d", day, sameDay+1)
+	return scanner.Err()
+}
 
-	line, err := json.Marshal(record)
+func appendLine(file *os.File, value any) error {
+	line, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}

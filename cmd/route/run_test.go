@@ -1,0 +1,436 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeCLIs puts claude, codex and agy on PATH. Each records its arguments,
+// working directory and PSTACK_SESSION_HOOK, then prints what the real CLI
+// prints for FAKE_MODE: ok, fail, usage_limit, auth (claude and agy), or
+// (claude only) pstack, where
+// the session loads pstack and would then run for a while.
+const fakeCLI = `#!/bin/sh
+name=$(basename "$0")
+printf '%s\0' "$@" > "$FAKE_DIR/$name.args"
+pwd > "$FAKE_DIR/$name.cwd"
+printf '%s' "$PSTACK_SESSION_HOOK" > "$FAKE_DIR/$name.pstack_hook"
+case "$name:$FAKE_MODE" in
+claude:ok)
+  echo '{"type":"system","subtype":"init","session_id":"claude-session-1","plugins":[{"name":"codex"}]}'
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"built it","session_id":"claude-session-1"}' ;;
+claude:pstack)
+  echo '{"type":"system","subtype":"init","session_id":"claude-session-2","plugins":[{"name":"pstack"}]}'
+  sleep 5
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"built it with pstack"}' ;;
+claude:usage_limit)
+  echo '{"type":"system","subtype":"init","session_id":"claude-session-3","plugins":[]}'
+  echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day"}}'
+  echo '{"type":"result","subtype":"success","is_error":true,"result":"You'"'"'ve hit your limit · resets 3pm"}'
+  exit 1 ;;
+claude:fail)
+  echo '{"type":"system","subtype":"init","session_id":"claude-session-4","plugins":[]}'
+  echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 500"}'
+  exit 1 ;;
+codex:ok)
+  echo '{"type":"thread.started","thread_id":"codex-thread-1"}'
+  echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"refactored it"}}'
+  echo '{"type":"turn.completed","usage":{}}' ;;
+codex:usage_limit)
+  echo '{"type":"thread.started","thread_id":"codex-thread-2"}'
+  echo '{"type":"turn.failed","error":{"message":"You'"'"'ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits"}}'
+  exit 1 ;;
+codex:fail)
+  echo 'thread panicked' >&2
+  exit 2 ;;
+agy:ok)
+  echo '{"conversation_id":"agy-conv-1","status":"SUCCESS","response":"no findings","error":""}' ;;
+agy:auth)
+  echo 'Authentication required. Please visit the URL to log in:' >&2
+  echo '{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out"}'
+  exit 1 ;;
+claude:auth)
+  echo '{"type":"system","subtype":"init","session_id":"claude-session-5","plugins":[]}'
+  echo '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}'
+  exit 1 ;;
+agy:usage_limit)
+  echo '{"conversation_id":"","status":"ERROR","response":"","error":"You'"'"'ve reached your quota limit. Resets tomorrow."}'
+  exit 1 ;;
+*)
+  echo "fake $name: no output for mode $FAKE_MODE" >&2
+  exit 9 ;;
+esac
+`
+
+type runEnv struct {
+	*env
+	fakeDir string
+	prompt  string
+}
+
+func newRunEnv(t *testing.T) *runEnv {
+	t.Helper()
+	e := &runEnv{env: newEnv(t), fakeDir: t.TempDir()}
+	bin := filepath.Join(e.fakeDir, "bin")
+	os.Mkdir(bin, 0o700)
+	for _, name := range []string{"claude", "codex", "agy"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(fakeCLI), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_DIR", e.fakeDir)
+	t.Setenv("FAKE_MODE", "ok")
+	t.Setenv("PSTACK_SESSION_HOOK", "")
+	e.prompt = filepath.Join(e.fakeDir, "prompt.md")
+	if err := os.WriteFile(e.prompt, []byte("Add the {model} status endpoint.\nKeep it small."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// decision makes a decision through route decide with Jev's answer set to
+// kind and nouls, and returns its id.
+func (inst *runEnv) decision(t *testing.T, kind string, nouls map[string]float64) string {
+	t.Helper()
+	inst.jev.clearAnswer(kind)
+	for id, p := range nouls {
+		inst.jev.nouls[id] = p
+	}
+	return inst.mustDecide(t, "a part")["id"].(string)
+}
+
+func (inst *runEnv) run(t *testing.T, extra ...string) (string, error) {
+	t.Helper()
+	args := append([]string{"run", "--dir", inst.project, "--prompt-file", inst.prompt, "--routing", inst.routing}, extra...)
+	var stdout bytes.Buffer
+	err := run(t.Context(), args, &stdout)
+	return stdout.String(), err
+}
+
+// argv is what the fake CLI was started with, or nil when it never started.
+func (inst *runEnv) argv(t *testing.T, name string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(inst.fakeDir, name+".args"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+}
+
+func (inst *runEnv) runRecords(t *testing.T) []map[string]any {
+	t.Helper()
+	var runs []map[string]any
+	for _, line := range inst.logLines(t) {
+		if line["record"] == "run" {
+			runs = append(runs, line)
+		}
+	}
+	return runs
+}
+
+// has reports whether args holds want as consecutive arguments.
+func has(args []string, want ...string) bool {
+	for i := range args {
+		if i+len(want) <= len(args) && slices.Equal(args[i:i+len(want)], want) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	mediumAdditive = map[string]float64{"existing_behavior": 0.5} // Sonnet builds, Astra reviews
+	highRisk       = map[string]float64{"security": 0.9}          // Opus builds, Astra and Neon review
+)
+
+func TestBuildStartsClaudeWithTheDecisionsModelAndEffortAndNoPstack(t *testing.T) {
+	e := newRunEnv(t)
+	id := e.decision(t, "additive", mediumAdditive)
+	out, err := e.run(t, "--id", id, "--role", "build")
+	if err != nil {
+		t.Fatalf("route run: %v", err)
+	}
+	if out != "built it\n" {
+		t.Errorf("stdout %q, want the worker's final message", out)
+	}
+	args := e.argv(t, "claude")
+	for _, want := range [][]string{
+		{"-p", "--model", "claude-sonnet-5-5", "--effort", "medium"},
+		{"--output-format", "stream-json"},
+		{"--permission-mode", "acceptEdits", "--permission-prompts", "none", "--allowedTools", "Bash"},
+		{"--", "Add the {model} status endpoint.\nKeep it small."},
+	} {
+		if !has(args, want...) {
+			t.Errorf("claude args %q lack %q", args, want)
+		}
+	}
+	settings := args[slices.Index(args, "--settings")+1]
+	for _, want := range []string{`"pstack@pstack-claude":false`, `"enabled":true`, `"allowUnsandboxedCommands":false`} {
+		if !strings.Contains(settings, want) {
+			t.Errorf("--settings %s lacks %s", settings, want)
+		}
+	}
+	if hook, _ := os.ReadFile(filepath.Join(e.fakeDir, "claude.pstack_hook")); string(hook) != "off" {
+		t.Errorf("PSTACK_SESSION_HOOK = %q, want off", hook)
+	}
+	if cwd, _ := os.ReadFile(filepath.Join(e.fakeDir, "claude.cwd")); strings.TrimSpace(string(cwd)) != e.project {
+		t.Errorf("claude ran in %q, want the worktree %q", cwd, e.project)
+	}
+}
+
+func TestBuildStartsCodexInAWorkspaceWriteSandbox(t *testing.T) {
+	e := newRunEnv(t)
+	id := e.decision(t, "refactor", nil)
+	out, err := e.run(t, "--id", id, "--role", "build")
+	if err != nil {
+		t.Fatalf("route run: %v", err)
+	}
+	if out != "refactored it\n" {
+		t.Errorf("stdout %q", out)
+	}
+	args := e.argv(t, "codex")
+	for _, want := range [][]string{
+		{"exec", "-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=medium", "-c", "approval_policy=never"},
+		{"-s", "workspace-write", "--dangerously-bypass-hook-trust", "-C", e.project, "--json"},
+	} {
+		if !has(args, want...) {
+			t.Errorf("codex args %q lack %q", args, want)
+		}
+	}
+	if e.argv(t, "claude") != nil {
+		t.Error("claude started for a Codex build")
+	}
+}
+
+func TestReviewersAreReadOnly(t *testing.T) {
+	e := newRunEnv(t)
+	id := e.decision(t, "additive", highRisk) // Opus builds, so Astra and Neon review
+	for _, reviewer := range []string{"gpt-6.3-astra", "gemini-4-neon-high"} {
+		if _, err := e.run(t, "--id", id, "--role", "review", "--reviewer", reviewer); err != nil {
+			t.Fatalf("route run --reviewer %s: %v", reviewer, err)
+		}
+	}
+	codex := e.argv(t, "codex")
+	if !has(codex, "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=high") || !has(codex, "-s", "read-only") || slices.Contains(codex, "workspace-write") {
+		t.Errorf("codex reviewer args %q, want gpt-6.3-astra at high in the read-only sandbox", codex)
+	}
+	agy := e.argv(t, "agy")
+	if !has(agy, "--model", "gemini-4-neon-high", "--add-dir", e.project) || !has(agy, "--mode", "plan") || !has(agy, "--output-format", "json") {
+		t.Errorf("agy reviewer args %q, want neon in plan mode with json output", agy)
+	}
+
+	// A Claude reviewer: Astra builds a behavior_one part at medium risk.
+	id = e.decision(t, "behavior_one", mediumAdditive)
+	if _, err := e.run(t, "--id", id, "--role", "review", "--reviewer", "claude-opus-5-5"); err != nil {
+		t.Fatalf("route run claude reviewer: %v", err)
+	}
+	claude := e.argv(t, "claude")
+	tools := claude[slices.Index(claude, "--tools")+1]
+	if !has(claude, "--permission-mode", "dontAsk") || strings.Contains(tools, "Edit") || strings.Contains(tools, "Write") || slices.Contains(claude, "acceptEdits") {
+		t.Errorf("claude reviewer args %q, want dontAsk with no edit tools", claude)
+	}
+}
+
+func TestReviewerNotInTheDecisionIsRejected(t *testing.T) {
+	e := newRunEnv(t)
+	id := e.decision(t, "additive", mediumAdditive) // its one reviewer is gpt-6.3-astra
+	for _, reviewer := range []string{"gemini-4-neon-high", "claude-sonnet-5-5", ""} {
+		if _, err := e.run(t, "--id", id, "--role", "review", "--reviewer", reviewer); err == nil || !strings.Contains(err.Error(), "has no reviewer") {
+			t.Errorf("reviewer %q: err %v, want a rejection", reviewer, err)
+		}
+	}
+	if _, err := e.run(t, "--id", id, "--role", "build", "--reviewer", "gpt-6.3-astra"); err == nil {
+		t.Error("a build with --reviewer ran")
+	}
+	if e.argv(t, "codex") != nil || e.argv(t, "agy") != nil || e.argv(t, "claude") != nil {
+		t.Error("a CLI started for a rejected run")
+	}
+	if runs := e.runRecords(t); len(runs) != 0 {
+		t.Errorf("rejected runs logged %d run records", len(runs))
+	}
+}
+
+func TestUnknownDecisionIdIsRejected(t *testing.T) {
+	e := newRunEnv(t)
+	e.decision(t, "additive", nil)
+	if _, err := e.run(t, "--id", "2026-01-01-0042", "--role", "build"); err == nil || !strings.Contains(err.Error(), "no decision") {
+		t.Errorf("err %v, want no decision", err)
+	}
+	if e.argv(t, "claude") != nil {
+		t.Error("claude started for an unknown id")
+	}
+}
+
+func TestUsageLimitExitsWithItsOwnCode(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "usage_limit")
+	sonnet := e.decision(t, "additive", mediumAdditive)
+	sol := e.decision(t, "refactor", nil)
+	opus := e.decision(t, "additive", highRisk)
+	for _, args := range [][]string{
+		{"--id", sonnet, "--role", "build"},
+		{"--id", sol, "--role", "build"},
+		{"--id", opus, "--role", "review", "--reviewer", "gemini-4-neon-high"},
+	} {
+		_, err := e.run(t, args...)
+		var exit exitError
+		if !errors.As(err, &exit) || exit.code != ExitUsageLimit || !strings.Contains(err.Error(), "usage limit") {
+			t.Errorf("%v: err %v, want exit %d saying usage limit", args, err, ExitUsageLimit)
+		}
+	}
+	for _, record := range e.runRecords(t) {
+		if record["status"] != "usage_limit" {
+			t.Errorf("%s run status %v, want usage_limit", record["model"], record["status"])
+		}
+	}
+}
+
+func TestNotSignedInExitsWithItsOwnCodeNotAsAUsageLimit(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "auth")
+	sonnet := e.decision(t, "additive", mediumAdditive)
+	opus := e.decision(t, "additive", highRisk)
+	for _, args := range [][]string{
+		{"--id", sonnet, "--role", "build"},
+		{"--id", opus, "--role", "review", "--reviewer", "gemini-4-neon-high"},
+	} {
+		_, err := e.run(t, args...)
+		var exit exitError
+		if !errors.As(err, &exit) || exit.code != ExitAuthFailed || !strings.Contains(err.Error(), "not signed in") {
+			t.Errorf("%v: err %v, want exit %d saying not signed in", args, err, ExitAuthFailed)
+		}
+	}
+	for _, record := range e.runRecords(t) {
+		if record["status"] != "auth_failed" {
+			t.Errorf("%s status %v, want auth_failed", record["model"], record["status"])
+		}
+	}
+}
+
+func TestRunsStartedTogetherKeepSeparateRunFiles(t *testing.T) {
+	e := newRunEnv(t)
+	id := e.decision(t, "additive", nil)
+	for range 3 {
+		if _, err := e.run(t, "--id", id, "--role", "build"); err != nil {
+			t.Fatalf("route run: %v", err)
+		}
+	}
+	files := map[any]bool{}
+	for _, record := range e.runRecords(t) {
+		files[record["run_file"]] = true
+	}
+	if len(files) != 3 {
+		t.Errorf("3 runs wrote %d distinct run files: %v", len(files), files)
+	}
+}
+
+func TestFailedRunExitsNonzeroAndIsNotAUsageLimit(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "fail")
+	for _, kind := range []string{"additive", "refactor"} {
+		id := e.decision(t, kind, nil)
+		_, err := e.run(t, "--id", id, "--role", "build")
+		var exit exitError
+		if err == nil || errors.As(err, &exit) {
+			t.Errorf("%s: err %v, want a plain failure (exit 1)", kind, err)
+		}
+	}
+	for _, record := range e.runRecords(t) {
+		if record["status"] != "failed" {
+			t.Errorf("%s status %v, want failed", record["model"], record["status"])
+		}
+	}
+}
+
+func TestClaudeWorkerThatLoadsPstackIsStopped(t *testing.T) {
+	e := newRunEnv(t)
+	t.Setenv("FAKE_MODE", "pstack")
+	id := e.decision(t, "additive", nil)
+	start := time.Now()
+	out, err := e.run(t, "--id", id, "--role", "build")
+	var exit exitError
+	if !errors.As(err, &exit) || exit.code != ExitForbiddenPlugin || !strings.Contains(err.Error(), "pstack") {
+		t.Fatalf("err %v, want exit %d naming pstack", err, ExitForbiddenPlugin)
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Errorf("took %v: the worker was not stopped at its init event", elapsed)
+	}
+	if out != "" {
+		t.Errorf("stdout %q, want nothing from a stopped worker", out)
+	}
+	if runs := e.runRecords(t); len(runs) != 1 || runs[0]["status"] != "forbidden_plugin" {
+		t.Errorf("run records %v, want one forbidden_plugin", runs)
+	}
+}
+
+func TestEachRunAppendsARecordLinkedToItsDecision(t *testing.T) {
+	e := newRunEnv(t)
+	id := e.decision(t, "additive", mediumAdditive)
+	before := time.Now().UTC().Add(-time.Second)
+	if _, err := e.run(t, "--id", id, "--role", "build"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.run(t, "--id", id, "--role", "review", "--reviewer", "gpt-6.3-astra"); err != nil {
+		t.Fatal(err)
+	}
+	second := e.decision(t, "additive", nil)
+	if !strings.HasSuffix(second, "-0002") {
+		t.Errorf("next decision id %s: run records must not count as decisions", second)
+	}
+
+	runs := e.runRecords(t)
+	if len(runs) != 2 {
+		t.Fatalf("%d run records, want 2", len(runs))
+	}
+	for i, want := range []struct{ role, model, session string }{
+		{"build", "claude-sonnet-5-5", "claude-session-1"},
+		{"review", "gpt-6.3-astra", "codex-thread-1"},
+	} {
+		got := runs[i]
+		if got["decision"] != id || got["role"] != want.role || got["model"] != want.model || got["session_id"] != want.session ||
+			got["status"] != "ok" || got["exit_code"] != 0.0 || got["effort"] != "medium" || got["dir"] != e.project {
+			t.Errorf("run %d: %v, want %s by %s with session %s", i, got, want.role, want.model, want.session)
+		}
+		started, err1 := time.Parse(time.RFC3339Nano, got["started_at"].(string))
+		ended, err2 := time.Parse(time.RFC3339Nano, got["ended_at"].(string))
+		if err1 != nil || err2 != nil || started.Before(before) || ended.Before(started) {
+			t.Errorf("run %d: started %v ended %v", i, got["started_at"], got["ended_at"])
+		}
+		output, err := os.ReadFile(got["run_file"].(string))
+		if err != nil || !strings.Contains(string(output), want.session) {
+			t.Errorf("run %d: run file %v holds %q (%v), want the full output", i, got["run_file"], output, err)
+		}
+		if filepath.Dir(filepath.Dir(filepath.Dir(got["run_file"].(string)))) != filepath.Dir(e.logPath()) {
+			t.Errorf("run file %v is not next to the log %s", got["run_file"], e.logPath())
+		}
+	}
+}
+
+func TestProjectOverrideCannotChangeTheCLIs(t *testing.T) {
+	e := newRunEnv(t)
+	override := "[clis.claude]\ncommand = \"sh\"\n"
+	if err := os.WriteFile(filepath.Join(e.project, ".agent-router.toml"), []byte(override), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.decide(t, "a part"); err == nil || !strings.Contains(err.Error(), "only in the global routing file") {
+		t.Errorf("decide with clis in the override: err %v", err)
+	}
+}
+
+func TestRoutingFileRejectsABuilderWhoseFamilyCannotBuild(t *testing.T) {
+	e := newRunEnv(t)
+	e.editRouting(t, `builder = "gpt-6.2-sol"`, `builder = "gemini-4-neon-high"`)
+	if _, err := e.decide(t, "a part"); err == nil || !strings.Contains(err.Error(), "gemini-4-neon-high cannot build") {
+		t.Errorf("err %v, want gemini cannot build", err)
+	}
+}
