@@ -51,7 +51,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
   - A retro skill: runs the eval, reads Entire transcripts of failed parts, and recommends a change to the routing file or none.
 - nixos-config installs `route` and both skills on ct-conner-technology-dev, pinned to a release, like the other tools.
 - pstack is not changed. It is a third-party plugin, and this sits beside it.
-- pstack is for Thomas and the lead only. Routed workers (builders, reviewers and shadow builders) run without it, so pstack does not shape the work between the lead and the routed agents (Thomas, 2026-12-13). All three tools load pstack when run headless today, so each worker run turns it off: `PSTACK_SESSION_HOOK=off` removes pstack's session-start instruction in `codex exec`, `agy -p` and `claude -p` (checked 2026-12-13), and pstack's skills must also be hidden from the worker, because a skill like typescript-best-practices triggers on its own. How to hide the skills per tool is settled and tested in build step 3.
+- pstack is for Thomas and the lead only. Routed workers (builders, reviewers and shadow builders) run without it, so pstack does not shape the work between the lead and the routed agents (Thomas, 2026-12-13). pstack is not installed in Codex or agy, which are used only as routed workers (removed 2026-12-13; a headless run of each then listed no pstack skills). Claude keeps pstack for the lead, so each Claude worker run turns it off: `PSTACK_SESSION_HOOK=off` removes pstack's session-start instruction (checked), and pstack's skills and agents must also be hidden, because a skill like typescript-best-practices triggers on its own. How to hide them for a Claude worker is settled and tested in build step 3.
 
 ### Routing
 
