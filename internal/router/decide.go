@@ -15,10 +15,14 @@ const (
 	// JevError: Jev failed or timed out, so the part gets the fallback builder
 	// and counts as high risk.
 	JevError Reason = "jev_error"
+	// HighRisk: the part is high risk and risk.high names a builder, which
+	// replaces the change kind's builder.
+	HighRisk Reason = "high_risk"
 )
 
 type Decision struct {
-	// Kind is the change kind the builder came from, empty on a fallback.
+	// Kind is the change kind the routing acted on, empty when it could not act
+	// on Jev's kind. A risk builder keeps it, so the retro sees what Jev read.
 	Kind      Kind
 	Builder   string
 	Effort    string
@@ -49,6 +53,12 @@ func Decide(cfg Config, answer *Answer) Decision {
 	d.Effort = rule.Effort
 	if d.Fallback != nil {
 		d.Effort = cfg.Fallback.Effort
+	}
+	if rule.Builder != "" && rule.Builder != d.Builder {
+		if d.Fallback == nil {
+			d.Fallback = new(HighRisk)
+		}
+		d.Builder = rule.Builder
 	}
 	d.Reviewers = cfg.reviewersFor(d.Builder, rule.Reviewers)
 	return d
