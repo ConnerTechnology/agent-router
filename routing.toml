@@ -8,7 +8,7 @@
 # builders or model names. Never put a model name in any text Jev reads.
 
 # Recorded in each decision as "global@v<version>". Bump it with every change.
-version = "0.3.0"
+version = "0.4.0"
 
 # One part in shadow_rate gets a shadow build (build step 5).
 shadow_rate = 5
@@ -84,6 +84,51 @@ effort = "high"
 "gpt-6.3-astra" = { family = "openai" }
 "gpt-6.2-sol" = { family = "openai" }
 "gemini-4-neon-high" = { family = "google" }
+
+# How `route run` starts each family's CLI, read from the global routing file
+# only: a project override cannot change what runs on this machine. `build` and
+# `review` are the arguments after `command`. Placeholders: {model}, {effort},
+# {dir} (the worktree), {git_dir} (the repository's shared git directory, so a
+# builder can commit) and {prompt} (the prompt file's text). A family with no
+# `build` only reviews. `usage_limit` is a regular expression for the CLI's
+# usage-limit error; a match exits with route's usage-limit code.
+#
+# Claude: pstack is turned off for workers. Until nixos-config stops
+# force-enabling it in managed settings, the `enabledPlugins` line has no
+# effect, so `forbid_plugins` makes route stop a run whose session loads it.
+# Builders edit and run commands inside Claude's sandbox, which can write only
+# the worktree and the git directory. Reviewers get read tools and git reads.
+[clis.claude]
+command = "claude"
+env = { PSTACK_SESSION_HOOK = "off" }
+forbid_plugins = ["pstack"]
+usage_limit = "(?i)hit your (usage )?limit|usage limit reached"
+build = ["-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose",
+  "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--add-dir", "{git_dir}",
+  "--settings", '{"enabledPlugins":{"pstack@pstack-claude":false},"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false,"filesystem":{"allowWrite":["{git_dir}"]}}}',
+  "--", "{prompt}"]
+review = ["-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose",
+  "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Read,Grep,Glob,Bash",
+  "--allowedTools", "Read,Grep,Glob,Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git status *)",
+  "--settings", '{"enabledPlugins":{"pstack@pstack-claude":false}}',
+  "--", "{prompt}"]
+
+# Codex: the sandbox is the permission. A builder writes the worktree and the git
+# directory; a reviewer reads only. approval_policy never runs with no prompts.
+[clis.openai]
+command = "codex"
+usage_limit = "(?i)usage limit"
+build = ["exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-c", "approval_policy=never",
+  "-s", "workspace-write", "--add-dir", "{git_dir}", "-C", "{dir}", "--json", "--", "{prompt}"]
+review = ["exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-c", "approval_policy=never",
+  "-s", "read-only", "-C", "{dir}", "--json", "--", "{prompt}"]
+
+# agy: Gemini only reviews in version 1. The model name carries the effort.
+# Plan mode refuses edits; --sandbox restricts its terminal.
+[clis.google]
+command = "agy"
+usage_limit = "(?i)quota limit|exhausted your quota|RESOURCE_EXHAUSTED|usage limit reached"
+review = ["-p", "{prompt}", "--model", "{model}", "--mode", "plan", "--sandbox", "--output-format", "json"]
 
 # The change kinds, in the order Jev sees them. Jev reads each name and criteria.
 [kinds.additive]

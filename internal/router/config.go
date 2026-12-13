@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -69,6 +70,7 @@ type Config struct {
 	Reviewers  []string          `toml:"reviewers"`
 	Kinds      map[Kind]KindRule `toml:"kinds"`
 	Risk       map[Risk]RiskRule `toml:"risk"`
+	CLIs       map[Family]CLI    `toml:"clis"`
 
 	// Source names the files this config came from, as the decision log records it.
 	Source string `toml:"-"`
@@ -114,7 +116,34 @@ type FallbackRule struct {
 }
 
 type Model struct {
-	Family string `toml:"family"`
+	Family Family `toml:"family"`
+}
+
+// Family is a model family. Each has one CLI that `route run` starts, and code
+// that reads that CLI's output.
+type Family string
+
+const (
+	Claude Family = "claude"
+	OpenAI Family = "openai"
+	Google Family = "google"
+)
+
+var Families = []Family{Claude, OpenAI, Google}
+
+// CLI is how `route run` starts a family's CLI. Build and Review are the
+// arguments after Command, with placeholders (see Placeholders). An empty
+// Build means the family only reviews.
+type CLI struct {
+	Command string            `toml:"command"`
+	Env     map[string]string `toml:"env"`
+	Build   []string          `toml:"build"`
+	Review  []string          `toml:"review"`
+	// UsageLimit matches the CLI's usage-limit error.
+	UsageLimit string `toml:"usage_limit"`
+	// ForbidPlugins names plugins a worker session must not load. Only the
+	// Claude CLI reports its plugins.
+	ForbidPlugins []string `toml:"forbid_plugins"`
 }
 
 type KindRule struct {
@@ -153,6 +182,9 @@ func LoadConfig(global []byte, projectDir string) (Config, error) {
 			var over map[string]any
 			if _, err := toml.Decode(string(override), &over); err != nil {
 				return Config{}, fmt.Errorf("%s: %w", overridePath, err)
+			}
+			if _, ok := over["clis"]; ok {
+				return Config{}, fmt.Errorf("%s: clis can be set only in the global routing file", overridePath)
 			}
 			mergeInto(merged, over)
 			sum := sha256.Sum256(override)
@@ -235,8 +267,28 @@ func (inst Config) validate() error {
 	}
 
 	for name, model := range inst.Models {
-		if model.Family == "" {
-			add("model %q has no family", name)
+		if !slices.Contains(Families, model.Family) {
+			add("model %q has unknown family %q", name, model.Family)
+		}
+	}
+	for family, cli := range inst.CLIs {
+		if !slices.Contains(Families, family) {
+			add("clis.%s: unknown family", family)
+			continue
+		}
+		if cli.Command == "" || len(cli.Review) == 0 {
+			add("clis.%s needs command and review", family)
+		}
+		for role, args := range map[string][]string{"build": cli.Build, "review": cli.Review} {
+			if len(args) > 0 && !slices.Contains(args, "{prompt}") {
+				add("clis.%s.%s must pass {prompt}", family, role)
+			}
+		}
+		if _, err := regexp.Compile(cli.UsageLimit); err != nil || cli.UsageLimit == "" {
+			add("clis.%s.usage_limit must be a regular expression", family)
+		}
+		if len(cli.ForbidPlugins) > 0 && family != Claude {
+			add("clis.%s.forbid_plugins: only the claude CLI reports its plugins", family)
 		}
 	}
 	checkModel := func(where, name string) {
@@ -244,12 +296,22 @@ func (inst Config) validate() error {
 			add("%s names unknown model %q", where, name)
 		}
 	}
-	checkModel("fallback.builder", inst.Fallback.Builder)
+	// Every model the routing can pick must have a CLI for its role.
+	checkBuilder := func(where, name string) {
+		checkModel(where, name)
+		if model, ok := inst.Models[name]; ok && len(inst.CLIs[model.Family].Build) == 0 {
+			add("%s: %s cannot build, clis.%s has no build", where, name, model.Family)
+		}
+	}
+	checkBuilder("fallback.builder", inst.Fallback.Builder)
 	if inst.Fallback.Effort == "" {
 		add("fallback.effort is empty")
 	}
 	for _, name := range inst.Reviewers {
 		checkModel("reviewers", name)
+		if model, ok := inst.Models[name]; ok && len(inst.CLIs[model.Family].Review) == 0 {
+			add("reviewers: %s cannot review, clis.%s has no review", name, model.Family)
+		}
 	}
 	for kind := range inst.Kinds {
 		if !slices.Contains(Kinds, kind) {
@@ -262,7 +324,7 @@ func (inst Config) validate() error {
 			add("kinds.%s needs criteria and builder", kind)
 			continue
 		}
-		checkModel("kinds."+string(kind)+".builder", rule.Builder)
+		checkBuilder("kinds."+string(kind)+".builder", rule.Builder)
 	}
 	for risk := range inst.Risk {
 		if !slices.Contains(RiskLevels, risk) {
@@ -280,7 +342,7 @@ func (inst Config) validate() error {
 		if risk != High {
 			add("risk.%s.builder: only risk.high may name a builder", risk)
 		}
-		checkModel("risk."+string(risk)+".builder", rule.Builder)
+		checkBuilder("risk."+string(risk)+".builder", rule.Builder)
 	}
 	if len(problems) > 0 {
 		return errors.New("routing file: " + strings.Join(problems, "; "))
