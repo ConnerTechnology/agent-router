@@ -1,0 +1,269 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	agentrouter "github.com/ConnerTechnology/agent-router"
+	"github.com/ConnerTechnology/agent-router/internal/router"
+)
+
+// Exit codes for `route run`. Any other failure exits 1.
+const (
+	ExitUsageLimit      = 3
+	ExitForbiddenPlugin = 4
+)
+
+// exitError carries an exit code other than 1 out of run.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (inst exitError) Error() string { return inst.err.Error() }
+
+// runWorker starts the router's pick for a decision: its builder, or one of
+// its reviewers, in the given worktree.
+func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("run", flag.ContinueOnError)
+	id := flags.String("id", "", "the decision id from route decide")
+	role := flags.String("role", "", "build or review")
+	reviewer := flags.String("reviewer", "", "with --role review: which of the decision's reviewers")
+	dir := flags.String("dir", "", "the worktree the worker runs in")
+	promptFile := flags.String("prompt-file", "", "file holding the worker's prompt")
+	routing := flags.String("routing", "", "a routing file to use instead of the built-in global one")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *id == "" || *dir == "" || *promptFile == "" || (*role != string(router.Build) && *role != string(router.Review)) {
+		return errors.New(usage)
+	}
+
+	// The CLIs come from the global routing file only: a project override,
+	// which lives in the worktree the worker edits, cannot change what runs.
+	global := agentrouter.GlobalRouting
+	if *routing != "" {
+		var err error
+		if global, err = os.ReadFile(*routing); err != nil {
+			return err
+		}
+	}
+	cfg, err := router.LoadConfig(global, "")
+	if err != nil {
+		return err
+	}
+	worktree, err := filepath.Abs(*dir)
+	if err != nil {
+		return err
+	}
+	prompt, err := os.ReadFile(*promptFile)
+	if err != nil {
+		return err
+	}
+	name, err := projectName(worktree)
+	if err != nil {
+		return err
+	}
+	logPath, err := router.LogPath(name)
+	if err != nil {
+		return err
+	}
+	decision, err := router.FindDecision(logPath, *id)
+	if err != nil {
+		return err
+	}
+
+	model, err := pick(decision, router.Role(*role), *reviewer)
+	if err != nil {
+		return err
+	}
+	family := cfg.Models[model].Family
+	cli, ok := cfg.CLIs[family]
+	if !ok {
+		return fmt.Errorf("%s: no CLI for family %q in the routing file", model, family)
+	}
+	template := cli.Review
+	if router.Role(*role) == router.Build {
+		template = cli.Build
+	}
+	if len(template) == 0 {
+		return fmt.Errorf("%s cannot %s: clis.%s has no %s", model, *role, family, *role)
+	}
+	gitDir, err := exec.Command("git", "-C", worktree, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
+	if err != nil {
+		return fmt.Errorf("%s is not a git worktree: %w", worktree, err)
+	}
+	argv := router.Placeholders{
+		Model:  model,
+		Effort: decision.Effort,
+		Dir:    worktree,
+		GitDir: strings.TrimSpace(string(gitDir)),
+		Prompt: string(prompt),
+	}.Args(template)
+
+	start := time.Now().UTC()
+	runFile := filepath.Join(filepath.Dir(logPath), "runs", strings.TrimSuffix(filepath.Base(logPath), ".jsonl"),
+		fmt.Sprintf("%s-%s-%s-%s.log", *id, *role, model, start.Format("20060102T150405")))
+	worker, err := startWorker(ctx, cli, family, worktree, argv, runFile)
+	if err != nil {
+		return err
+	}
+
+	status := router.RunOK
+	switch {
+	case worker.forbidden != "":
+		status = router.RunForbiddenPlugin
+	case worker.exitCode != 0 || worker.result.Failed:
+		status = router.RunFailed
+		if worker.result.UsageLimit || regexp.MustCompile(cli.UsageLimit).MatchString(worker.result.Error+"\n"+worker.stderr) {
+			status = router.RunUsageLimit
+		}
+	}
+	record := router.RunRecord{
+		Decision:  *id,
+		Role:      router.Role(*role),
+		Model:     model,
+		Effort:    decision.Effort,
+		Dir:       worktree,
+		StartedAt: start,
+		EndedAt:   time.Now().UTC(),
+		Status:    status,
+		ExitCode:  worker.exitCode,
+		SessionID: worker.result.SessionID,
+		RunFile:   runFile,
+	}
+	if err := router.AppendRun(logPath, record); err != nil {
+		return fmt.Errorf("appending the run to the decision log: %w", err)
+	}
+
+	if worker.result.Final != "" {
+		fmt.Fprintln(stdout, worker.result.Final)
+	}
+	switch status {
+	case router.RunForbiddenPlugin:
+		return exitError{ExitForbiddenPlugin, fmt.Errorf("%s loaded the %s plugin, which workers must not have; stopped it. Full output: %s", model, worker.forbidden, runFile)}
+	case router.RunUsageLimit:
+		return exitError{ExitUsageLimit, fmt.Errorf("%s is at its account's usage limit; re-route to the Claude model for this change kind. Full output: %s", model, runFile)}
+	case router.RunFailed:
+		return fmt.Errorf("%s %s failed (exit %d): %s. Full output: %s", model, *role, worker.exitCode, firstLine(worker.result.Error, worker.stderr), runFile)
+	}
+	return nil
+}
+
+// pick returns the model the decision allows for this role: the builder, or
+// the lead's override of it, or one of the decision's reviewers.
+func pick(decision router.Record, role router.Role, reviewer string) (string, error) {
+	if role == router.Build {
+		if reviewer != "" {
+			return "", errors.New("--reviewer goes with --role review")
+		}
+		if decision.Override != nil {
+			return decision.Override.Builder, nil
+		}
+		return decision.Builder, nil
+	}
+	if !slices.Contains(decision.Reviewers, reviewer) {
+		return "", fmt.Errorf("decision %s has no reviewer %q; its reviewers are %v", decision.ID, reviewer, decision.Reviewers)
+	}
+	return reviewer, nil
+}
+
+type workerRun struct {
+	result    router.WorkerResult
+	exitCode  int
+	stderr    string
+	forbidden string // the forbidden plugin the session loaded, if any
+}
+
+// startWorker runs the CLI to the end, with its stdout and stderr copied to
+// the run file. A Claude session that loads a forbidden plugin is stopped as
+// soon as its init event shows it, before the model does any work.
+func startWorker(ctx context.Context, cli router.CLI, family router.Family, dir string, argv []string, runFile string) (workerRun, error) {
+	if err := os.MkdirAll(filepath.Dir(runFile), 0o700); err != nil {
+		return workerRun{}, err
+	}
+	file, err := os.OpenFile(runFile, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return workerRun{}, err
+	}
+	defer file.Close()
+	shared := &lockedWriter{w: file}
+
+	cmd := exec.CommandContext(ctx, cli.Command, argv...)
+	cmd.Dir = dir
+	cmd.Env = os.Environ()
+	for key, value := range cli.Env {
+		cmd.Env = append(cmd.Env, key+"="+value)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = io.MultiWriter(shared, &stderr)
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return workerRun{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		return workerRun{}, fmt.Errorf("starting %s: %w", cli.Command, err)
+	}
+
+	var run workerRun
+	var stdout bytes.Buffer
+	reader := bufio.NewReader(pipe)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		shared.Write(line)
+		stdout.Write(line)
+		if plugins, ok := router.ClaudePlugins(line); ok && family == router.Claude && run.forbidden == "" {
+			for _, plugin := range cli.ForbidPlugins {
+				if slices.Contains(plugins, plugin) {
+					run.forbidden = plugin
+					cmd.Process.Kill()
+					break
+				}
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	waitErr := cmd.Wait()
+	run.exitCode = cmd.ProcessState.ExitCode()
+	if waitErr != nil && run.exitCode == 0 {
+		return workerRun{}, waitErr
+	}
+	run.result = router.ParseOutput(family, stdout.Bytes())
+	run.stderr = stderr.String()
+	return run, nil
+}
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (inst *lockedWriter) Write(p []byte) (int, error) {
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	return inst.w.Write(p)
+}
+
+func firstLine(texts ...string) string {
+	for _, text := range texts {
+		if line, _, _ := strings.Cut(strings.TrimSpace(text), "\n"); line != "" {
+			return line
+		}
+	}
+	return "no error text"
+}

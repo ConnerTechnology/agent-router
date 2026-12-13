@@ -1,0 +1,174 @@
+package router
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+)
+
+// Placeholders are the values a CLI's arguments may name.
+type Placeholders struct {
+	Model  string
+	Effort string
+	Dir    string
+	GitDir string
+	Prompt string
+}
+
+// Args fills in the placeholders in one pass, so text in the prompt is never
+// read as a placeholder.
+func (inst Placeholders) Args(template []string) []string {
+	replacer := strings.NewReplacer(
+		"{model}", inst.Model,
+		"{effort}", inst.Effort,
+		"{dir}", inst.Dir,
+		"{git_dir}", inst.GitDir,
+		"{prompt}", inst.Prompt,
+	)
+	args := make([]string, len(template))
+	for i, arg := range template {
+		args[i] = replacer.Replace(arg)
+	}
+	return args
+}
+
+// WorkerResult is what a CLI's output says about its run.
+type WorkerResult struct {
+	SessionID string
+	// Final is the worker's last message.
+	Final string
+	// Failed is set when the output reports an error, whatever the exit code.
+	Failed bool
+	// Error is the error text the output reported, matched against the CLI's
+	// usage_limit pattern.
+	Error string
+	// UsageLimit is set when the output says so in a structured field.
+	UsageLimit bool
+}
+
+// ParseOutput reads a finished run's stdout in the family's output format:
+// Claude's stream-json, Codex's --json events, or agy's json result.
+func ParseOutput(family Family, stdout []byte) WorkerResult {
+	var r WorkerResult
+	if family == Google {
+		var out struct {
+			ConversationID string `json:"conversation_id"`
+			Status         string `json:"status"`
+			Response       string `json:"response"`
+			Error          string `json:"error"`
+		}
+		if json.Unmarshal(bytes.TrimSpace(stdout), &out) != nil {
+			return WorkerResult{Failed: true, Error: "agy printed no json result"}
+		}
+		return WorkerResult{SessionID: out.ConversationID, Final: out.Response, Failed: out.Status == "ERROR" || out.Error != "", Error: out.Error}
+	}
+	sawResult := false
+	for line := range bytes.Lines(stdout) {
+		var event map[string]json.RawMessage
+		if json.Unmarshal(line, &event) != nil {
+			continue
+		}
+		switch family {
+		case Claude:
+			sawResult = readClaude(event, &r) || sawResult
+		case OpenAI:
+			sawResult = readCodex(event, &r) || sawResult
+		}
+	}
+	if !sawResult {
+		r.Failed = true
+		if r.Error == "" {
+			r.Error = "the CLI printed no final result"
+		}
+	}
+	return r
+}
+
+// readClaude reads one stream-json event and says whether it was the result.
+func readClaude(event map[string]json.RawMessage, r *WorkerResult) bool {
+	var kind string
+	json.Unmarshal(event["type"], &kind)
+	switch kind {
+	case "system":
+		if r.SessionID == "" {
+			json.Unmarshal(event["session_id"], &r.SessionID)
+		}
+	case "rate_limit_event":
+		var info struct {
+			Status string `json:"status"`
+		}
+		json.Unmarshal(event["rate_limit_info"], &info)
+		r.UsageLimit = r.UsageLimit || info.Status == "rejected"
+	case "result":
+		var isError bool
+		json.Unmarshal(event["is_error"], &isError)
+		json.Unmarshal(event["result"], &r.Final)
+		json.Unmarshal(event["session_id"], &r.SessionID)
+		if isError {
+			r.Failed, r.Error = true, r.Final
+		}
+		return true
+	}
+	return false
+}
+
+// readCodex reads one `codex exec --json` event and says whether it ended
+// the turn.
+func readCodex(event map[string]json.RawMessage, r *WorkerResult) bool {
+	var kind string
+	json.Unmarshal(event["type"], &kind)
+	switch kind {
+	case "thread.started":
+		json.Unmarshal(event["thread_id"], &r.SessionID)
+	case "item.completed":
+		var item struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		json.Unmarshal(event["item"], &item)
+		if item.Type == "agent_message" {
+			r.Final = item.Text
+		}
+	case "error":
+		var message string
+		json.Unmarshal(event["message"], &message)
+		r.Failed, r.Error = true, joinError(r.Error, message)
+	case "turn.failed":
+		var failed struct {
+			Message string `json:"message"`
+		}
+		json.Unmarshal(event["error"], &failed)
+		r.Failed, r.Error = true, joinError(r.Error, failed.Message)
+		return true
+	case "turn.completed":
+		return true
+	}
+	return false
+}
+
+// ClaudePlugins returns the plugins a Claude session loaded when line is its
+// init event.
+func ClaudePlugins(line []byte) ([]string, bool) {
+	var init struct {
+		Type    string `json:"type"`
+		Subtype string `json:"subtype"`
+		Plugins []struct {
+			Name string `json:"name"`
+		} `json:"plugins"`
+	}
+	if json.Unmarshal(line, &init) != nil || init.Type != "system" || init.Subtype != "init" {
+		return nil, false
+	}
+	names := []string{}
+	for _, plugin := range init.Plugins {
+		names = append(names, plugin.Name)
+	}
+	return names, true
+}
+
+func joinError(have, add string) string {
+	if have == "" || add == "" || strings.Contains(have, add) {
+		return have + add
+	}
+	return have + "; " + add
+}
