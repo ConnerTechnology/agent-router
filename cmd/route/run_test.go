@@ -23,7 +23,7 @@ pwd > "$FAKE_DIR/$name.cwd"
 printf '%s' "$PSTACK_SESSION_HOOK" > "$FAKE_DIR/$name.pstack_hook"
 case "$name:$FAKE_MODE" in
 claude:ok)
-  echo '{"type":"system","subtype":"init","session_id":"claude-session-1","plugins":[{"name":"codex"}]}'
+  echo '{"type":"system","subtype":"init","session_id":"claude-session-1","plugins":[]}'
   echo '{"type":"result","subtype":"success","is_error":false,"result":"built it","session_id":"claude-session-1"}' ;;
 claude:pstack)
   echo '{"type":"system","subtype":"init","session_id":"claude-session-2","plugins":[{"name":"pstack"}]}'
@@ -175,7 +175,7 @@ func TestBuildStartsClaudeWithTheDecisionsModelAndEffortAndNoPstack(t *testing.T
 		}
 	}
 	settings := args[slices.Index(args, "--settings")+1]
-	for _, want := range []string{`"pstack@pstack-claude":false`, `"enabled":true`, `"allowUnsandboxedCommands":false`} {
+	for _, want := range []string{`"pstack@pstack-claude":false`, `"codex@openai-codex":false`, `"enabled":true`, `"allowUnsandboxedCommands":false`} {
 		if !strings.Contains(settings, want) {
 			t.Errorf("--settings %s lacks %s", settings, want)
 		}

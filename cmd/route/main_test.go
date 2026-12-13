@@ -580,7 +580,7 @@ func TestProjectOverrideChangesOnlyWhatItSets(t *testing.T) {
 	e.jev.nouls["existing_behavior"] = 0.5
 	record := e.mustDecide(t, "a part")
 	check(t, "override", record, want{builder: "gpt-6.3-astra", effort: "medium", risk: "medium", reviewers: []string{"claude-opus-5-5"}})
-	if !strings.HasPrefix(record["routing_file"].(string), "global@v0.4.0+project@") {
+	if !strings.HasPrefix(record["routing_file"].(string), "global@v0.4.1+project@") {
 		t.Errorf("routing_file = %v, want it to name the project override", record["routing_file"])
 	}
 	req, _ := e.jev.lastRequest(t)

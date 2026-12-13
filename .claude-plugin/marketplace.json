@@ -1,0 +1,12 @@
+{
+  "name": "agent-router",
+  "owner": { "name": "Conner Technology" },
+  "description": "The lead skill for routing a feature's parts to Claude, Codex and Gemini with route.",
+  "plugins": [
+    {
+      "name": "agent-router",
+      "source": "./plugin",
+      "description": "The lead skill: split a feature, route each part, dispatch builders and cross-family reviewers, track it in GitHub, and release."
+    }
+  ]
+}

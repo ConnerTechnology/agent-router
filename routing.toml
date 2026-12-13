@@ -8,7 +8,7 @@
 # builders or model names. Never put a model name in any text Jev reads.
 
 # Recorded in each decision as "global@v<version>". Bump it with every change.
-version = "0.4.0"
+version = "0.4.1"
 
 # One part in shadow_rate gets a shadow build (build step 5).
 shadow_rate = 5
@@ -95,25 +95,27 @@ effort = "high"
 # `usage_limit` matches the CLI's usage-limit error and `auth_error` its
 # not-signed-in error; each exits with its own code (see `route run`).
 #
-# Claude: pstack is turned off for workers. Until nixos-config stops
-# force-enabling it in managed settings, the `enabledPlugins` line has no
-# effect, so `forbid_plugins` makes route stop a run whose session loads it.
+# Claude: pstack, the codex plugin and this repo's lead plugin are turned off
+# for workers. pstack and the lead skill are for the lead only, and the codex
+# plugin would let a Claude worker hand its work to Codex outside the routing.
+# A plugin enabled in managed settings can't be turned off per session, so
+# `forbid_plugins` makes route stop a run whose session loads any of them.
 # Builders edit and run commands inside Claude's sandbox, which can write only
 # the worktree, with no way out of it. Reviewers get read tools and git reads.
 [clis.claude]
 command = "claude"
 env = { PSTACK_SESSION_HOOK = "off" }
-forbid_plugins = ["pstack"]
+forbid_plugins = ["pstack", "codex", "agent-router"]
 usage_limit = "(?i)hit your (usage )?limit|usage limit reached"
 auth_error = "(?i)not logged in|please run /login"
 build = ["-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose",
   "--permission-mode", "acceptEdits", "--permission-prompts", "none", "--allowedTools", "Bash",
-  "--settings", '{"enabledPlugins":{"pstack@pstack-claude":false},"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}',
+  "--settings", '{"enabledPlugins":{"pstack@pstack-claude":false,"codex@openai-codex":false,"agent-router@agent-router":false},"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}',
   "--", "{prompt}"]
 review = ["-p", "--model", "{model}", "--effort", "{effort}", "--output-format", "stream-json", "--verbose",
   "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Read,Grep,Glob,Bash",
   "--allowedTools", "Read,Grep,Glob,Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git status *)",
-  "--settings", '{"enabledPlugins":{"pstack@pstack-claude":false}}',
+  "--settings", '{"enabledPlugins":{"pstack@pstack-claude":false,"codex@openai-codex":false,"agent-router@agent-router":false}}',
   "--", "{prompt}"]
 
 # Codex: the sandbox is the permission. A builder writes the worktree (Codex
