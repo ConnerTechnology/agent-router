@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,6 +117,21 @@ func FindDecision(path, id string) (Record, error) {
 		return Record{}, fmt.Errorf("no decision %q in %s", id, path)
 	}
 	return *found, nil
+}
+
+// ReadLog returns the whole log, read under a shared lock so it never ends in
+// half a line.
+func ReadLog(path string) ([]byte, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	var data []byte
+	err := withLog(path, syscall.LOCK_SH, func(file *os.File) error {
+		var err error
+		data, err = io.ReadAll(file)
+		return err
+	})
+	return data, err
 }
 
 // Role is what a worker does for a decision.
