@@ -19,7 +19,9 @@ import (
 	"github.com/ConnerTechnology/agent-router/internal/router"
 )
 
-const usage = `usage: route decide --project <repo dir> --part "<short description>" [--feature-issue N] [--part-issue N]`
+const usage = `usage:
+  route decide --project <repo dir> --part "<short description>" [--feature-issue N] [--part-issue N]
+  route eval --labels <labels.jsonl> [--set tune|holdout|all] [--runs N] [--reverse-kinds]`
 
 func main() {
 	if err := run(context.Background(), os.Args[1:], os.Stdout); err != nil {
@@ -29,10 +31,16 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout io.Writer) error {
-	if len(args) == 0 || args[0] != "decide" {
+	if len(args) == 0 {
 		return errors.New(usage)
 	}
-	return decide(ctx, args[1:], stdout)
+	switch args[0] {
+	case "decide":
+		return decide(ctx, args[1:], stdout)
+	case "eval":
+		return eval(ctx, args[1:], stdout)
+	}
+	return errors.New(usage)
 }
 
 func decide(ctx context.Context, args []string, stdout io.Writer) error {
@@ -42,8 +50,7 @@ func decide(ctx context.Context, args []string, stdout io.Writer) error {
 	var featureIssue, partIssue *int
 	flags.Func("feature-issue", "the feature's parent issue number", issueFlag(&featureIssue))
 	flags.Func("part-issue", "the part's sub-issue number", issueFlag(&partIssue))
-	routingPath := flags.String("routing", "", "a routing file to use instead of the built-in global one")
-	keyFile := flags.String("jev-key-file", envOr("JEV_API_KEY_FILE", "/run/secrets/jev_api_key"), "file holding the Jev API key")
+	shared := sharedFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -51,14 +58,7 @@ func decide(ctx context.Context, args []string, stdout io.Writer) error {
 		return errors.New(usage)
 	}
 
-	global := agentrouter.GlobalRouting
-	if *routingPath != "" {
-		var err error
-		if global, err = os.ReadFile(*routingPath); err != nil {
-			return err
-		}
-	}
-	cfg, err := router.LoadConfig(global, *project)
+	cfg, jev, err := shared.load(*project)
 	if err != nil {
 		return err
 	}
@@ -70,14 +70,9 @@ func decide(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	key, err := os.ReadFile(*keyFile)
-	if err != nil {
-		return fmt.Errorf("reading the Jev key: %w", err)
-	}
 
-	jev := &router.JevClient{Key: strings.TrimSpace(string(key)), HTTP: http.DefaultClient}
 	start := time.Now()
-	answer, version, jevErr := jev.Ask(ctx, cfg, *part)
+	answer, version, jevErr := jev.Ask(ctx, cfg, *part, router.Kinds)
 	jevRecord := router.JevRecord{Model: version, LatencyMS: time.Since(start).Milliseconds()}
 	var decision router.Decision
 	if jevErr != nil {
@@ -110,6 +105,41 @@ func decide(ctx context.Context, args []string, stdout io.Writer) error {
 	out := json.NewEncoder(stdout)
 	out.SetIndent("", "  ")
 	return out.Encode(record)
+}
+
+// shared are the flags decide and eval both take: where the routing file and
+// the Jev key come from.
+type shared struct {
+	routing *string
+	keyFile *string
+}
+
+func sharedFlags(flags *flag.FlagSet) shared {
+	return shared{
+		routing: flags.String("routing", "", "a routing file to use instead of the built-in global one"),
+		keyFile: flags.String("jev-key-file", envOr("JEV_API_KEY_FILE", "/run/secrets/jev_api_key"), "file holding the Jev API key"),
+	}
+}
+
+// load reads the routing file, with the project's override when projectDir is
+// set, and the Jev key.
+func (inst shared) load(projectDir string) (router.Config, *router.JevClient, error) {
+	global := agentrouter.GlobalRouting
+	if *inst.routing != "" {
+		var err error
+		if global, err = os.ReadFile(*inst.routing); err != nil {
+			return router.Config{}, nil, err
+		}
+	}
+	cfg, err := router.LoadConfig(global, projectDir)
+	if err != nil {
+		return router.Config{}, nil, err
+	}
+	key, err := os.ReadFile(*inst.keyFile)
+	if err != nil {
+		return router.Config{}, nil, fmt.Errorf("reading the Jev key: %w", err)
+	}
+	return cfg, &router.JevClient{Key: strings.TrimSpace(string(key)), HTTP: http.DefaultClient}, nil
 }
 
 func issueFlag(target **int) func(string) error {

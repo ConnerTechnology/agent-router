@@ -16,6 +16,10 @@ import (
 // OverrideFile is the name of a project's override file at its repo root.
 const OverrideFile = ".agent-router.toml"
 
+// DescriptionPath is where the part's description sits in the state sent to
+// Jev. Every question names it, in backticks.
+const DescriptionPath = "`part.description`"
+
 type Kind string
 
 const (
@@ -25,6 +29,7 @@ const (
 	BehaviorMany Kind = "behavior_many"
 )
 
+// Kinds is the order the change-kind options are sent to Jev in.
 var Kinds = []Kind{Additive, Refactor, BehaviorOne, BehaviorMany}
 
 type Risk string
@@ -35,31 +40,72 @@ const (
 	High   Risk = "high"
 )
 
-// RiskLevels is ordered lowest first, the order Jev's Score levels use.
+// RiskLevels is ordered lowest first.
 var RiskLevels = []Risk{Low, Medium, High}
+
+// Hazard is one way a mistake in a part could be costly. Each is its own Noul
+// question, and a clear yes on any of them makes the part high risk.
+type Hazard string
+
+const (
+	StoredData      Hazard = "stored_data"
+	Security        Hazard = "security"
+	SharedInterface Hazard = "shared_interface"
+	HardToNotice    Hazard = "hard_to_notice"
+	HardToUndo      Hazard = "hard_to_undo"
+)
+
+var Hazards = []Hazard{StoredData, Security, SharedInterface, HardToNotice, HardToUndo}
 
 // Config is the routing file after a project's override is applied.
 type Config struct {
-	Version             string            `toml:"version"`
-	ConfidenceThreshold float64           `toml:"confidence_threshold"`
-	ShadowRate          int               `toml:"shadow_rate"`
-	Jev                 JevConfig         `toml:"jev"`
-	Fallback            FallbackRule      `toml:"fallback"`
-	Models              map[string]Model  `toml:"models"`
-	Reviewers           []string          `toml:"reviewers"`
-	Kinds               map[Kind]KindRule `toml:"kinds"`
-	Risk                map[Risk]RiskRule `toml:"risk"`
+	Version    string            `toml:"version"`
+	ShadowRate int               `toml:"shadow_rate"`
+	Thresholds Thresholds        `toml:"thresholds"`
+	Jev        JevConfig         `toml:"jev"`
+	Questions  Questions         `toml:"questions"`
+	Fallback   FallbackRule      `toml:"fallback"`
+	Models     map[string]Model  `toml:"models"`
+	Reviewers  []string          `toml:"reviewers"`
+	Kinds      map[Kind]KindRule `toml:"kinds"`
+	Risk       map[Risk]RiskRule `toml:"risk"`
 
 	// Source names the files this config came from, as the decision log records it.
 	Source string `toml:"-"`
+}
+
+type Thresholds struct {
+	// Kind is the least probability of Jev's change kind that the routing acts on.
+	Kind float64 `toml:"kind"`
+	// A Noul at or above Yes reads yes, below No reads no, and between is unsettled.
+	Yes float64 `toml:"yes"`
+	No  float64 `toml:"no"`
 }
 
 type JevConfig struct {
 	URL            string `toml:"url"`
 	Model          string `toml:"model"`
 	TimeoutSeconds int    `toml:"timeout_seconds"`
-	KindQuestion   string `toml:"kind_question"`
-	RiskQuestion   string `toml:"risk_question"`
+}
+
+// Questions holds the wording of every question sent to Jev.
+type Questions struct {
+	// Kind is the Choice over the change kinds; its options are kinds.*.criteria.
+	Kind ChoiceQuestion `toml:"kind"`
+	// Fits asks whether any change kind fits the part at all.
+	Fits             NoulQuestion            `toml:"fits"`
+	Hazards          map[Hazard]NoulQuestion `toml:"hazards"`
+	ExistingBehavior NoulQuestion            `toml:"existing_behavior"`
+}
+
+type ChoiceQuestion struct {
+	Instructions string `toml:"instructions"`
+}
+
+type NoulQuestion struct {
+	Instructions string `toml:"instructions"`
+	True         string `toml:"true"`
+	False        string `toml:"false"`
 }
 
 type FallbackRule struct {
@@ -77,14 +123,14 @@ type KindRule struct {
 }
 
 type RiskRule struct {
-	Criteria  string `toml:"criteria"`
 	Effort    string `toml:"effort"`
 	Reviewers int    `toml:"reviewers"`
 }
 
 // LoadConfig parses the global routing file and applies the project's
 // override file if the project has one. The override changes only the keys it
-// sets; a list it sets replaces the global list.
+// sets; a list it sets replaces the global list. An empty projectDir means no
+// project.
 func LoadConfig(global []byte, projectDir string) (Config, error) {
 	var merged map[string]any
 	if _, err := toml.Decode(string(global), &merged); err != nil {
@@ -94,20 +140,22 @@ func LoadConfig(global []byte, projectDir string) (Config, error) {
 	version, _ := merged["version"].(string)
 	source := "global@v" + version
 
-	overridePath := projectDir + "/" + OverrideFile
-	override, err := os.ReadFile(overridePath)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
-		return Config{}, err
-	default:
-		var over map[string]any
-		if _, err := toml.Decode(string(override), &over); err != nil {
-			return Config{}, fmt.Errorf("%s: %w", overridePath, err)
+	if projectDir != "" {
+		overridePath := projectDir + "/" + OverrideFile
+		override, err := os.ReadFile(overridePath)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			return Config{}, err
+		default:
+			var over map[string]any
+			if _, err := toml.Decode(string(override), &over); err != nil {
+				return Config{}, fmt.Errorf("%s: %w", overridePath, err)
+			}
+			mergeInto(merged, over)
+			sum := sha256.Sum256(override)
+			source += fmt.Sprintf("+project@%x", sum[:4])
 		}
-		mergeInto(merged, over)
-		sum := sha256.Sum256(override)
-		source += fmt.Sprintf("+project@%x", sum[:4])
 	}
 
 	var buf bytes.Buffer
@@ -142,15 +190,48 @@ func (inst Config) validate() error {
 	var problems []string
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 
-	if inst.ConfidenceThreshold <= 0 || inst.ConfidenceThreshold > 1 {
-		add("confidence_threshold must be in (0, 1], got %v", inst.ConfidenceThreshold)
+	t := inst.Thresholds
+	if !(0 < t.No && t.No < t.Yes && t.Yes <= 1) {
+		add("thresholds need 0 < no < yes <= 1, got no %v yes %v", t.No, t.Yes)
 	}
-	if inst.Jev.URL == "" || inst.Jev.Model == "" || inst.Jev.KindQuestion == "" || inst.Jev.RiskQuestion == "" {
-		add("jev needs url, model, kind_question and risk_question")
+	if t.Kind <= 0 || t.Kind > 1 {
+		add("thresholds.kind must be in (0, 1], got %v", t.Kind)
+	}
+	if inst.Jev.URL == "" || inst.Jev.Model == "" {
+		add("jev needs url and model")
 	}
 	if inst.Jev.TimeoutSeconds <= 0 {
 		add("jev.timeout_seconds must be positive")
 	}
+
+	checkInstructions := func(where, text string) {
+		if !strings.Contains(text, DescriptionPath) {
+			add("%s.instructions must name %s", where, DescriptionPath)
+		}
+	}
+	checkNoul := func(where string, q NoulQuestion) {
+		checkInstructions(where, q.Instructions)
+		if q.True == "" || q.False == "" {
+			add("%s needs true and false criteria", where)
+		}
+	}
+	checkInstructions("questions.kind", inst.Questions.Kind.Instructions)
+	checkNoul("questions.fits", inst.Questions.Fits)
+	checkNoul("questions.existing_behavior", inst.Questions.ExistingBehavior)
+	for hazard := range inst.Questions.Hazards {
+		if !slices.Contains(Hazards, hazard) {
+			add("unknown hazard %q", hazard)
+		}
+	}
+	for _, hazard := range Hazards {
+		q, ok := inst.Questions.Hazards[hazard]
+		if !ok {
+			add("questions.hazards.%s is missing", hazard)
+			continue
+		}
+		checkNoul("questions.hazards."+string(hazard), q)
+	}
+
 	for name, model := range inst.Models {
 		if model.Family == "" {
 			add("model %q has no family", name)
@@ -187,9 +268,8 @@ func (inst Config) validate() error {
 		}
 	}
 	for _, risk := range RiskLevels {
-		rule, ok := inst.Risk[risk]
-		if !ok || rule.Criteria == "" || rule.Effort == "" {
-			add("risk.%s needs criteria, effort and reviewers", risk)
+		if rule, ok := inst.Risk[risk]; !ok || rule.Effort == "" {
+			add("risk.%s needs effort and reviewers", risk)
 		}
 	}
 	if len(problems) > 0 {

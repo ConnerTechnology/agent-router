@@ -1,13 +1,14 @@
 # Global routing file for `route decide`. Edited by hand: a retro's recommended
 # change is a PR to this file. A project can override any key in a
 # .agent-router.toml at its repo root.
+#
+# Every question Jev answers, its options, its criteria and the thresholds that
+# read the answers live here. Jev reads the instructions, the option names, the
+# kinds' criteria and the true and false criteria. It never sees question ids,
+# builders or model names. Never put a model name in any text Jev reads.
 
 # Recorded in each decision as "global@v<version>". Bump it with every change.
-version = "0.1.0"
-
-# Below this confidence on change kind the part goes to the fallback builder.
-# Below it on risk the part counts as high risk.
-confidence_threshold = 0.6
+version = "0.2.0"
 
 # One part in shadow_rate gets a shadow build (build step 5).
 shadow_rate = 5
@@ -16,13 +17,62 @@ shadow_rate = 5
 # reviewers, each from a family that is neither the builder's nor already picked.
 reviewers = ["claude-opus-5-5", "gpt-6.3-astra", "gemini-4-neon-high"]
 
+[thresholds]
+# The routing uses the change kind's builder only when questions.fits is a yes
+# and the chosen kind's probability is at least this.
+kind = 0.6
+# A Noul at or above yes reads yes, below no reads no; between is unsettled.
+# Risk: any hazard yes is high; any hazard unsettled, or existing_behavior not
+# a no, is medium; otherwise low.
+yes = 0.7
+no = 0.3
+
 [jev]
 url = "https://api.typesafe.ai/v1/systemone"
-# Pinned so the threshold keeps meaning what it meant when it was set.
+# Pinned so the thresholds keep meaning what they meant when they were set.
 model = "jev-1.14.0"
+# Covers the whole call, retries included.
 timeout_seconds = 10
-kind_question = "What kind of change is this?"
-risk_question = "How costly would a mistake in this change be: regressions, broken compatibility, security, data loss?"
+
+# The state Jev reads is {"part": {"description": "<the part's description>"}}.
+
+[questions.kind]
+instructions = "Which kind of change does `part.description` describe?"
+
+[questions.fits]
+instructions = "Does `part.description` describe one piece of work on code or configuration that adds something new, restructures code, or changes how existing code behaves?"
+true = "One piece of work, even when it has several related steps: something new, a restructure with no behavior change, or a change to existing behavior."
+false = "Only documents change, such as a spec, a README or a guide; or the part lists unrelated fixes in different areas."
+
+[questions.hazards.stored_data]
+instructions = "Could a mistake in the change described by `part.description` lose, corrupt or wrongly record stored data?"
+true = "The change writes or reshapes data that is kept: a database schema or migration, saved records, money amounts, or backups."
+false = "The change writes no kept data, such as a new command, a layout fix or a renamed variable."
+
+[questions.hazards.security]
+instructions = "Does the change described by `part.description` handle secrets, credentials, authentication or permissions?"
+true = "The change reads, stores, sends or checks a secret, an API key, a password, a token, a login or an access permission."
+false = "The change has no secrets, logins or permissions in it, such as a new report or a faster test."
+
+[questions.hazards.shared_interface]
+instructions = "Does the change described by `part.description` alter something that other code, systems or users already depend on?"
+true = "It changes a public API, a data or file format, a command's flags or output, or a helper that other code calls."
+false = "It adds something nothing depends on yet, or changes code that only one place uses."
+
+[questions.hazards.hard_to_notice]
+instructions = "Does the change described by `part.description` produce a result that nobody sees right away, such as a value that gets saved, a status that gets recorded, a step that runs in the background, or a setting that matters only after a restart?"
+true = "Its result is stored, recorded or acted on later, so a wrong result would sit there without an error."
+false = "Its result shows directly when someone runs it: a command's output, a screen, a test result or a build."
+
+[questions.hazards.hard_to_undo]
+instructions = "Would a mistake in the change described by `part.description` be hard to undo?"
+true = "Undoing it takes more than reverting the code: deleted machines or data, a remote host that may not come back after a reboot, or a release users cannot roll back from."
+false = "Reverting the commit and deploying again puts everything back as it was."
+
+[questions.existing_behavior]
+instructions = "Does the change described by `part.description` change what something that already exists does for its users?"
+true = "A command, feature, setting or rule that already exists works differently afterward: a fix, a changed rule, a changed default or a removed feature."
+false = "Only new things are added, or code, tests or build checks are reorganized and the software does exactly what it did before."
 
 [fallback]
 builder = "claude-opus-5-5"
@@ -35,34 +85,31 @@ effort = "high"
 "gpt-6.2-sol" = { family = "openai" }
 "gemini-4-neon-high" = { family = "google" }
 
-# Jev reads each criteria text. Never put a model name in one.
+# The change kinds, in the order Jev sees them. Jev reads each name and criteria.
 [kinds.additive]
-criteria = "Adds something new, such as an endpoint, command, component, field or file, that follows a pattern already used in the code. Existing behavior stays the same."
+criteria = "Adds something new that did not exist before, such as an endpoint, command, component, field or file. Everything that already exists works the same afterward."
 builder = "claude-sonnet-5-5"
 
 [kinds.refactor]
-criteria = "Renames, moves or restructures existing code with no change in behavior. Everything works exactly as before."
+criteria = "Changes the code without changing what the software does: renames, moves, restructures, or work on tests and build checks only."
 builder = "gpt-6.2-sol"
 
 [kinds.behavior_one]
-criteria = "Changes how existing behavior works in one place, such as fixing a bug or changing one rule."
+criteria = "Changes how one existing feature, command or rule behaves, such as fixing a bug or changing one check."
 builder = "gpt-6.3-astra"
 
 [kinds.behavior_many]
-criteria = "Changes existing behavior in several places that must all change together and stay consistent, such as a data format, a shared rule or a public interface."
+criteria = "Changes how existing behavior works in several places that must change together and stay consistent, such as a data format, a shared rule or a public interface."
 builder = "claude-opus-5-5"
 
 [risk.low]
-criteria = "low"
 effort = "medium"
 reviewers = 0
 
 [risk.medium]
-criteria = "medium"
 effort = "medium"
 reviewers = 1
 
 [risk.high]
-criteria = "high"
 effort = "high"
 reviewers = 2

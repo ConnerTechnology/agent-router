@@ -3,23 +3,29 @@ package router
 import "slices"
 
 // Reason says why the router departed from the table: the builder from the
-// change-kind table, or the risk Jev answered.
+// change-kind table, or the risk from Jev's answers.
 type Reason string
 
 const (
-	LowConfidence Reason = "low_confidence"
-	// JevError is not in the spec: Jev failed or timed out, so the part gets
-	// the fallback builder and counts as high risk.
+	// NoKindFits: Jev answered a clear no to whether any change kind fits.
+	NoKindFits Reason = "no_kind_fits"
+	// KindUnsure: whether a kind fits is unsettled, or the chosen kind's
+	// probability is under thresholds.kind.
+	KindUnsure Reason = "kind_unsure"
+	// JevError: Jev failed or timed out, so the part gets the fallback builder
+	// and counts as high risk.
 	JevError Reason = "jev_error"
 )
 
 type Decision struct {
+	// Kind is the change kind the builder came from, empty on a fallback.
+	Kind      Kind
 	Builder   string
 	Effort    string
 	Reviewers []string
-	// Risk is the level the routing used, after the confidence rule.
-	Risk         Risk
-	Fallback     *Reason
+	Risk      Risk
+	Fallback  *Reason
+	// RiskFallback is set when the risk did not come from Jev's answers.
 	RiskFallback *Reason
 }
 
@@ -27,21 +33,16 @@ type Decision struct {
 // failed.
 func Decide(cfg Config, answer *Answer) Decision {
 	var d Decision
-	switch {
-	case answer == nil:
+	if answer == nil {
 		d.Builder, d.Fallback = cfg.Fallback.Builder, new(JevError)
-	case answer.KindConfidence < cfg.ConfidenceThreshold:
-		d.Builder, d.Fallback = cfg.Fallback.Builder, new(LowConfidence)
-	default:
-		d.Builder = cfg.Kinds[answer.Kind].Builder
-	}
-	switch {
-	case answer == nil:
 		d.Risk, d.RiskFallback = High, new(JevError)
-	case answer.RiskConfidence < cfg.ConfidenceThreshold:
-		d.Risk, d.RiskFallback = High, new(LowConfidence)
-	default:
-		d.Risk = answer.Risk
+	} else {
+		d.Risk = cfg.Thresholds.risk(*answer)
+		if reason := cfg.Thresholds.kindFallback(*answer); reason != nil {
+			d.Builder, d.Fallback = cfg.Fallback.Builder, reason
+		} else {
+			d.Kind, d.Builder = answer.Kind, cfg.Kinds[answer.Kind].Builder
+		}
 	}
 
 	rule := cfg.Risk[d.Risk]
@@ -51,6 +52,35 @@ func Decide(cfg Config, answer *Answer) Decision {
 	}
 	d.Reviewers = cfg.reviewersFor(d.Builder, rule.Reviewers)
 	return d
+}
+
+// kindFallback says why the routing cannot act on Jev's change kind, or nil
+// when it can: a kind clearly fits and the chosen one is likely enough.
+func (t Thresholds) kindFallback(a Answer) *Reason {
+	switch {
+	case a.Fits < t.No:
+		return new(NoKindFits)
+	case a.Fits < t.Yes || a.KindProbabilities[a.Kind] < t.Kind:
+		return new(KindUnsure)
+	}
+	return nil
+}
+
+// risk is the truth table over the hazard answers. A clear yes on any hazard
+// is high. An unsettled hazard, or a part that may change existing behavior,
+// is medium. Clear noes on everything is low.
+func (t Thresholds) risk(a Answer) Risk {
+	unsettled := false
+	for _, p := range a.Hazards {
+		if p >= t.Yes {
+			return High
+		}
+		unsettled = unsettled || p >= t.No
+	}
+	if unsettled || a.ExistingBehavior >= t.No {
+		return Medium
+	}
+	return Low
 }
 
 // reviewersFor walks the reviewers list, strongest first, and takes up to n

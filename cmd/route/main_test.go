@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,51 +13,123 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	agentrouter "github.com/ConnerTechnology/agent-router"
 )
 
 const testKey = "test-key-not-real"
 
-// fakeJev answers like Jev and keeps the last request it got.
+var hazardIDs = []string{"stored_data", "security", "shared_interface", "hard_to_notice", "hard_to_undo"}
+
+// fakeJev answers every question in a request the way Jev does: the Choice
+// picks kind at kindP and splits the rest evenly, and each Noul answers its
+// value in nouls, or a clear no when it has none.
 type fakeJev struct {
-	status  int
-	reply   string
-	request map[string]any
-	auth    string
-	block   bool
+	mu       sync.Mutex
+	kind     string
+	kindP    float64
+	nouls    map[string]float64
+	model    string
+	status   int       // when set, every request fails with it
+	failures []failure // served first, one per request
+	block    bool
+	requests [][]byte
+	auth     string
+}
+
+type failure struct {
+	status     int
+	retryAfter string
+}
+
+// clearAnswer is a part Jev reads plainly: the kind at 0.9, a kind clearly
+// fits, and a clear no on every risk question.
+func (inst *fakeJev) clearAnswer(kind string) {
+	inst.kind, inst.kindP, inst.nouls = kind, 0.9, map[string]float64{"fits": 0.95}
 }
 
 func (inst *fakeJev) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	inst.auth = r.Header.Get("Authorization")
 	body, _ := io.ReadAll(r.Body)
-	inst.request = nil
-	json.Unmarshal(body, &inst.request)
-	if inst.block {
+	inst.mu.Lock()
+	inst.auth = r.Header.Get("Authorization")
+	inst.requests = append(inst.requests, body)
+	var fail *failure
+	if len(inst.failures) > 0 {
+		fail, inst.failures = &inst.failures[0], inst.failures[1:]
+	}
+	inst.mu.Unlock()
+
+	switch {
+	case inst.block:
 		<-r.Context().Done()
 		return
+	case fail != nil:
+		if fail.retryAfter != "" {
+			w.Header().Set("Retry-After", fail.retryAfter)
+		}
+		w.WriteHeader(fail.status)
+		io.WriteString(w, `{"detail":"try again later"}`)
+		return
+	case inst.status != 0:
+		w.WriteHeader(inst.status)
+		io.WriteString(w, `{"detail":"boom"}`)
+		return
 	}
-	w.WriteHeader(inst.status)
-	io.WriteString(w, inst.reply)
+
+	var req struct {
+		Questions map[string]struct {
+			Type     string          `json:"type"`
+			Criteria json.RawMessage `json:"criteria"`
+		} `json:"questions"`
+	}
+	json.Unmarshal(body, &req)
+	answers := map[string]any{}
+	for id, q := range req.Questions {
+		switch q.Type {
+		case "choice":
+			var options map[string]any
+			json.Unmarshal(q.Criteria, &options)
+			probabilities := map[string]float64{}
+			for name := range options {
+				probabilities[name] = (1 - inst.kindP) / float64(len(options)-1)
+			}
+			probabilities[inst.kind] = inst.kindP
+			answers[id] = map[string]any{"type": "choice", "choice": inst.kind, "confidence": 0.5, "probabilities": probabilities}
+		case "noul":
+			p, ok := inst.nouls[id]
+			if !ok {
+				p = 0.05
+			}
+			answers[id] = map[string]any{"type": "noul", "noul": p}
+		}
+	}
+	model := inst.model
+	if model == "" {
+		model = "jev-1.14.0"
+	}
+	json.NewEncoder(w).Encode(map[string]any{"model": model, "answers": answers, "usage": map[string]int{"input_tokens": 1, "output_tokens": 1}})
 }
 
-// answer sets the reply Jev gives: a change kind with its confidence, and the
-// low, medium and high risk probabilities with the risk confidence.
-func (inst *fakeJev) answer(kind string, kindConfidence float64, risk [3]float64, riskConfidence float64) {
-	inst.status = http.StatusOK
-	inst.reply = fmt.Sprintf(`{"model":"jev-1.14.0","answers":{
-		"kind":{"type":"choice","choice":%q,"confidence":%v,"probabilities":{%q:%v}},
-		"risk":{"type":"score","score":0.5,"confidence":%v,"legend":{"0":"low","1":"medium","2":"high"},
-			"probabilities":{"0":%v,"1":%v,"2":%v}}},"usage":{"input_tokens":1,"output_tokens":1}}`,
-		kind, kindConfidence, kind, kindConfidence, riskConfidence, risk[0], risk[1], risk[2])
+func (inst *fakeJev) requestCount() int {
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	return len(inst.requests)
 }
 
-var (
-	lowRisk    = [3]float64{1, 0, 0}
-	mediumRisk = [3]float64{0, 1, 0}
-	highRisk   = [3]float64{0, 0, 1}
-)
+func (inst *fakeJev) lastRequest(t *testing.T) (map[string]any, []byte) {
+	t.Helper()
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	raw := inst.requests[len(inst.requests)-1]
+	var req map[string]any
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("request is not JSON: %v", err)
+	}
+	return req, raw
+}
 
 type env struct {
 	jev        *fakeJev
@@ -70,7 +143,7 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	jev := &fakeJev{}
-	jev.answer("additive", 1, lowRisk, 1)
+	jev.clearAnswer("additive")
 	server := httptest.NewServer(jev)
 	t.Cleanup(server.Close)
 
@@ -99,6 +172,15 @@ func (inst *env) writeRouting(t *testing.T) {
 	}
 }
 
+func (inst *env) editRouting(t *testing.T, old, new string) {
+	t.Helper()
+	if !strings.Contains(inst.routingSrc, old) {
+		t.Fatalf("routing file has no %q", old)
+	}
+	inst.routingSrc = strings.Replace(inst.routingSrc, old, new, 1)
+	inst.writeRouting(t)
+}
+
 func (inst *env) decide(t *testing.T, part string, extra ...string) (map[string]any, error) {
 	t.Helper()
 	args := append([]string{"decide", "--project", inst.project, "--part", part,
@@ -123,9 +205,13 @@ func (inst *env) mustDecide(t *testing.T, part string, extra ...string) map[stri
 	return record
 }
 
+func (inst *env) logPath() string {
+	return filepath.Join(inst.stateDir, "agent-router", "ConnerTechnology-star-railroad.jsonl")
+}
+
 func (inst *env) logLines(t *testing.T) []map[string]any {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(inst.stateDir, "agent-router", "ConnerTechnology-star-railroad.jsonl"))
+	data, err := os.ReadFile(inst.logPath())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +243,7 @@ type want struct {
 	riskFallback any
 }
 
-func check(t *testing.T, record map[string]any, w want) {
+func check(t *testing.T, label string, record map[string]any, w want) {
 	t.Helper()
 	got := want{
 		builder:      record["builder"].(string),
@@ -169,9 +255,15 @@ func check(t *testing.T, record map[string]any, w want) {
 	}
 	if got.builder != w.builder || got.effort != w.effort || got.risk != w.risk ||
 		!slices.Equal(got.reviewers, w.reviewers) || got.fallback != w.fallback || got.riskFallback != w.riskFallback {
-		t.Errorf("decision\n got  %+v\n want %+v", got, w)
+		t.Errorf("%s: decision\n got  %+v\n want %+v", label, got, w)
 	}
 }
+
+var (
+	lowSonnet    = want{builder: "claude-sonnet-5-5", effort: "medium", risk: "low", reviewers: nil}
+	mediumSonnet = want{builder: "claude-sonnet-5-5", effort: "medium", risk: "medium", reviewers: []string{"gpt-6.3-astra"}}
+	highSonnet   = want{builder: "claude-sonnet-5-5", effort: "high", risk: "high", reviewers: []string{"gpt-6.3-astra", "gemini-4-neon-high"}}
+)
 
 func TestChangeKindPicksTheBuilderFromTheSpecTable(t *testing.T) {
 	e := newEnv(t)
@@ -181,67 +273,85 @@ func TestChangeKindPicksTheBuilderFromTheSpecTable(t *testing.T) {
 		"behavior_one":  "gpt-6.3-astra",
 		"behavior_many": "claude-opus-5-5",
 	} {
-		e.jev.answer(kind, 0.9, lowRisk, 1)
-		record := e.mustDecide(t, "a part")
-		check(t, record, want{builder: builder, effort: "medium", risk: "low", reviewers: nil, fallback: nil, riskFallback: nil})
+		e.jev.clearAnswer(kind)
+		check(t, kind, e.mustDecide(t, "a part"), want{builder: builder, effort: "medium", risk: "low", reviewers: nil})
 	}
 }
 
-func TestChangeKindConfidenceBelowThresholdUsesFallbackOpusAtHigh(t *testing.T) {
+// The builder comes from the change kind only when a kind clearly fits (0.7)
+// and the chosen kind's probability is at least 0.6. Otherwise Opus at high.
+func TestChangeKindTruthTable(t *testing.T) {
 	e := newEnv(t)
-	e.jev.answer("refactor", 0.59, lowRisk, 1)
-	check(t, e.mustDecide(t, "a part"), want{
-		builder: "claude-opus-5-5", effort: "high", risk: "low", reviewers: nil, fallback: "low_confidence", riskFallback: nil,
-	})
-
-	e.jev.answer("refactor", 0.6, lowRisk, 1)
-	check(t, e.mustDecide(t, "a part"), want{
-		builder: "gpt-6.2-sol", effort: "medium", risk: "low", reviewers: nil, fallback: nil, riskFallback: nil,
-	})
-}
-
-func TestRiskConfidenceBelowThresholdCountsAsHighAndIsMarked(t *testing.T) {
-	e := newEnv(t)
-	e.jev.answer("additive", 1, [3]float64{0.68, 0.32, 0}, 0.52)
-	record := e.mustDecide(t, "a part")
-	check(t, record, want{
-		builder: "claude-sonnet-5-5", effort: "high", risk: "high",
-		reviewers: []string{"gpt-6.3-astra", "gemini-4-neon-high"}, fallback: nil, riskFallback: "low_confidence",
-	})
-	if jevRisk := record["jev"].(map[string]any)["risk"]; jevRisk != "low" {
-		t.Errorf("jev.risk = %v, want Jev's own answer low", jevRisk)
+	sol := want{builder: "gpt-6.2-sol", effort: "medium", risk: "low", reviewers: nil}
+	opus := func(reason string) want {
+		return want{builder: "claude-opus-5-5", effort: "high", risk: "low", reviewers: nil, fallback: reason}
 	}
-}
-
-func TestReviewersComeFromOtherFamiliesStrongestFirst(t *testing.T) {
-	e := newEnv(t)
-	cases := []struct {
-		kind      string
-		risk      [3]float64
-		effort    string
-		reviewers []string
+	for _, c := range []struct {
+		fits, kindP float64
+		want        want
 	}{
-		{"additive", lowRisk, "medium", nil},
-		{"additive", mediumRisk, "medium", []string{"gpt-6.3-astra"}},
-		{"additive", highRisk, "high", []string{"gpt-6.3-astra", "gemini-4-neon-high"}},
-		{"behavior_one", mediumRisk, "medium", []string{"claude-opus-5-5"}},
-		{"behavior_one", highRisk, "high", []string{"claude-opus-5-5", "gemini-4-neon-high"}},
-		{"refactor", highRisk, "high", []string{"claude-opus-5-5", "gemini-4-neon-high"}},
+		{0.95, 0.9, sol},
+		{0.7, 0.6, sol},
+		{0.69, 0.9, opus("kind_unsure")},
+		{0.3, 0.9, opus("kind_unsure")},
+		{0.95, 0.59, opus("kind_unsure")},
+		{0.29, 0.9, opus("no_kind_fits")},
+		{0.1, 0.4, opus("no_kind_fits")},
+	} {
+		e.jev.clearAnswer("refactor")
+		e.jev.kindP, e.jev.nouls["fits"] = c.kindP, c.fits
+		check(t, fmt.Sprintf("fits %v kind %v", c.fits, c.kindP), e.mustDecide(t, "a part"), c.want)
 	}
-	for _, c := range cases {
-		e.jev.answer(c.kind, 1, c.risk, 1)
-		record := e.mustDecide(t, "a part")
-		if got := reviewers(record); !slices.Equal(got, c.reviewers) || record["effort"] != c.effort {
-			t.Errorf("%s at risk %v: reviewers %v effort %v, want %v %v", c.kind, c.risk, got, record["effort"], c.reviewers, c.effort)
+}
+
+func TestFallbackBuilderStillGetsTheRiskLevelsReviewers(t *testing.T) {
+	e := newEnv(t)
+	e.jev.nouls = map[string]float64{"fits": 0.1, "security": 0.9}
+	check(t, "no kind, high risk", e.mustDecide(t, "a part"), want{
+		builder: "claude-opus-5-5", effort: "high", risk: "high",
+		reviewers: []string{"gpt-6.3-astra", "gemini-4-neon-high"}, fallback: "no_kind_fits",
+	})
+}
+
+// Risk: any hazard at 0.7 or more is high. Else any hazard at 0.3 or more is
+// medium. Else existing_behavior at 0.3 or more is medium. Else low.
+func TestRiskTruthTable(t *testing.T) {
+	e := newEnv(t)
+	type row struct {
+		nouls map[string]float64
+		want  want
+	}
+	rows := []row{
+		{map[string]float64{}, lowSonnet},
+		{map[string]float64{"existing_behavior": 0.29, "stored_data": 0.29}, lowSonnet},
+		{map[string]float64{"existing_behavior": 0.3}, mediumSonnet},
+		{map[string]float64{"existing_behavior": 0.99}, mediumSonnet},
+		{map[string]float64{"security": 0.5, "hard_to_undo": 0.8}, highSonnet},
+		{map[string]float64{"existing_behavior": 0.99, "shared_interface": 0.7}, highSonnet},
+	}
+	for _, hazard := range hazardIDs {
+		rows = append(rows,
+			row{map[string]float64{hazard: 0.7}, highSonnet},
+			row{map[string]float64{hazard: 0.69}, mediumSonnet},
+			row{map[string]float64{hazard: 0.3}, mediumSonnet},
+			row{map[string]float64{hazard: 0.29}, lowSonnet},
+		)
+	}
+	for _, r := range rows {
+		e.jev.clearAnswer("additive")
+		for id, p := range r.nouls {
+			e.jev.nouls[id] = p
 		}
+		data, _ := json.Marshal(r.nouls)
+		check(t, string(data), e.mustDecide(t, "a part"), r.want)
 	}
 }
 
 func TestJevErrorFallsBackAndCountsAsHighRisk(t *testing.T) {
 	e := newEnv(t)
-	e.jev.status, e.jev.reply = http.StatusInternalServerError, `{"detail":"boom"}`
+	e.jev.status = http.StatusInternalServerError
 	record := e.mustDecide(t, "a part")
-	check(t, record, want{
+	check(t, "500", record, want{
 		builder: "claude-opus-5-5", effort: "high", risk: "high",
 		reviewers: []string{"gpt-6.3-astra", "gemini-4-neon-high"}, fallback: "jev_error", riskFallback: "jev_error",
 	})
@@ -249,12 +359,14 @@ func TestJevErrorFallsBackAndCountsAsHighRisk(t *testing.T) {
 	if jev["error"] == nil || jev["kind"] != nil {
 		t.Errorf("jev = %v, want an error and no answer", jev)
 	}
+	if n := e.jev.requestCount(); n != 1 {
+		t.Errorf("a 500 was sent %d times, want once", n)
+	}
 }
 
 func TestJevTimeoutFallsBack(t *testing.T) {
 	e := newEnv(t)
-	e.routingSrc = strings.Replace(e.routingSrc, "timeout_seconds = 10", "timeout_seconds = 1", 1)
-	e.writeRouting(t)
+	e.editRouting(t, "timeout_seconds = 10", "timeout_seconds = 1")
 	e.jev.block = true
 	record := e.mustDecide(t, "a part")
 	if record["fallback"] != "jev_error" || record["builder"] != "claude-opus-5-5" {
@@ -262,34 +374,159 @@ func TestJevTimeoutFallsBack(t *testing.T) {
 	}
 }
 
-func TestJevSeesOnlyThePartDescriptionWithThePinnedModel(t *testing.T) {
+func TestRateLimitAndOverloadAreRetriedThenAnswered(t *testing.T) {
 	e := newEnv(t)
-	e.mustDecide(t, "Add a GET /files/{id}/status endpoint")
-	if e.jev.request["state"] != "Add a GET /files/{id}/status endpoint" {
-		t.Errorf("state = %v", e.jev.request["state"])
+	e.jev.failures = []failure{{429, "0"}, {529, "0"}}
+	check(t, "429 then 529", e.mustDecide(t, "a part"), lowSonnet)
+	if n := e.jev.requestCount(); n != 3 {
+		t.Errorf("Jev got %d requests, want 3", n)
 	}
-	if e.jev.request["model"] != "jev-1.14.0" {
-		t.Errorf("model = %v, want the pinned jev-1.14.0", e.jev.request["model"])
+}
+
+func TestRetryWithoutRetryAfterBacksOff(t *testing.T) {
+	e := newEnv(t)
+	e.jev.failures = []failure{{429, ""}}
+	start := time.Now()
+	check(t, "429 without retry-after", e.mustDecide(t, "a part"), lowSonnet)
+	if elapsed := time.Since(start); elapsed < 200*time.Millisecond {
+		t.Errorf("retried after %v, want a backoff", elapsed)
 	}
-	if e.jev.auth != "Bearer "+testKey {
-		t.Errorf("Authorization header is not the key from the key file")
+}
+
+func TestRetriesStopAfterFourAttempts(t *testing.T) {
+	e := newEnv(t)
+	e.jev.failures = slices.Repeat([]failure{{529, "0"}}, 10)
+	record := e.mustDecide(t, "a part")
+	if record["fallback"] != "jev_error" || record["risk"] != "high" {
+		t.Errorf("fallback %v risk %v, want jev_error high", record["fallback"], record["risk"])
 	}
-	criteria := e.jev.request["questions"].(map[string]any)["kind"].(map[string]any)["criteria"].(map[string]any)
-	for _, text := range criteria {
-		for _, model := range []string{"claude", "gpt", "gemini", "opus", "sonnet"} {
-			if strings.Contains(strings.ToLower(text.(string)), model) {
-				t.Errorf("change-kind criteria name a model: %q", text)
-			}
+	if n := e.jev.requestCount(); n != 4 {
+		t.Errorf("Jev got %d requests, want 4", n)
+	}
+}
+
+func TestRetryAfterBeyondTheTimeoutGivesUpAtOnce(t *testing.T) {
+	e := newEnv(t)
+	e.jev.failures = []failure{{429, "60"}}
+	start := time.Now()
+	record := e.mustDecide(t, "a part")
+	if record["fallback"] != "jev_error" || e.jev.requestCount() != 1 || time.Since(start) > 2*time.Second {
+		t.Errorf("fallback %v after %d requests in %v, want jev_error after 1 at once",
+			record["fallback"], e.jev.requestCount(), time.Since(start))
+	}
+}
+
+func TestOtherClientErrorsAreNotRetried(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized} {
+		e := newEnv(t)
+		e.jev.status = status
+		record := e.mustDecide(t, "a part")
+		if record["fallback"] != "jev_error" || e.jev.requestCount() != 1 {
+			t.Errorf("HTTP %d: fallback %v after %d requests, want jev_error after 1", status, record["fallback"], e.jev.requestCount())
 		}
 	}
 }
 
-func TestRecordLogsTheVersionJevAnsweredWith(t *testing.T) {
+func TestJevGetsTheDescriptionAndEveryQuestionInOneRequest(t *testing.T) {
 	e := newEnv(t)
-	e.jev.reply = strings.Replace(e.jev.reply, `"model":"jev-1.14.0"`, `"model":"jev-1.15.2"`, 1)
-	record := e.mustDecide(t, "a part")
-	if got := record["jev"].(map[string]any)["model"]; got != "jev-1.15.2" {
-		t.Errorf("jev.model = %v, want the version in the response", got)
+	e.mustDecide(t, "Add a GET /files/{id}/status endpoint")
+	if n := e.jev.requestCount(); n != 1 {
+		t.Fatalf("Jev got %d requests, want 1", n)
+	}
+	req, raw := e.jev.lastRequest(t)
+
+	state, _ := json.Marshal(req["state"])
+	if string(state) != `{"part":{"description":"Add a GET /files/{id}/status endpoint"}}` {
+		t.Errorf("state = %s", state)
+	}
+	if req["model"] != "jev-1.14.0" {
+		t.Errorf("model = %v, want the pinned jev-1.14.0", req["model"])
+	}
+	if e.jev.auth != "Bearer "+testKey {
+		t.Errorf("Authorization header is not the key from the key file")
+	}
+
+	questions := req["questions"].(map[string]any)
+	wantIDs := append([]string{"kind", "fits", "existing_behavior"}, hazardIDs...)
+	if got := slices.Sorted(maps.Keys(questions)); !slices.Equal(got, slices.Sorted(slices.Values(wantIDs))) {
+		t.Errorf("question ids %v, want %v", got, wantIDs)
+	}
+	for id, q := range questions {
+		q := q.(map[string]any)
+		if !strings.Contains(q["instructions"].(string), "`part.description`") {
+			t.Errorf("%s does not name `part.description`: %q", id, q["instructions"])
+		}
+		wantType := "noul"
+		if id == "kind" {
+			wantType = "choice"
+		}
+		if q["type"] != wantType {
+			t.Errorf("%s is a %v, want %s", id, q["type"], wantType)
+		}
+		if criteria := q["criteria"].(map[string]any); wantType == "noul" && (criteria["true"] == "" || criteria["false"] == "") {
+			t.Errorf("%s has criteria %v, want true and false", id, criteria)
+		}
+	}
+
+	// Jev reads every instruction and criterion: none may name a model.
+	text := strings.ToLower(string(raw))
+	for _, model := range []string{"claude", "gpt", "gemini", "opus", "sonnet"} {
+		if strings.Contains(text, model) {
+			t.Errorf("the request names a model: %q", model)
+		}
+	}
+	if got := optionOrder(t, raw); !slices.Equal(got, []string{"additive", "refactor", "behavior_one", "behavior_many"}) {
+		t.Errorf("change-kind options sent in order %v", got)
+	}
+}
+
+// optionOrder reads the change-kind option names in the order they were sent.
+func optionOrder(t *testing.T, raw []byte) []string {
+	t.Helper()
+	var req struct {
+		Questions struct {
+			Kind struct {
+				Criteria json.RawMessage `json:"criteria"`
+			} `json:"kind"`
+		} `json:"questions"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatal(err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(req.Questions.Kind.Criteria))
+	decoder.Token() // {
+	var names []string
+	for decoder.More() {
+		name, _ := decoder.Token()
+		names = append(names, name.(string))
+		var skip any
+		decoder.Decode(&skip)
+	}
+	return names
+}
+
+func TestRecordLogsEveryAnswerAndTheVersionJevAnsweredWith(t *testing.T) {
+	e := newEnv(t)
+	e.jev.model = "jev-1.15.2"
+	e.jev.nouls = map[string]float64{"fits": 0.8, "stored_data": 0.4, "existing_behavior": 0.2}
+	jev := e.mustDecide(t, "a part")["jev"].(map[string]any)
+	if jev["model"] != "jev-1.15.2" {
+		t.Errorf("jev.model = %v, want the version in the response", jev["model"])
+	}
+	if jev["fits"] != 0.8 || jev["existing_behavior"] != 0.2 || jev["kind"] != "additive" {
+		t.Errorf("jev fits %v existing_behavior %v kind %v", jev["fits"], jev["existing_behavior"], jev["kind"])
+	}
+	if p := jev["kind_probabilities"].(map[string]any); len(p) != 4 || p["additive"] != 0.9 {
+		t.Errorf("kind_probabilities = %v", p)
+	}
+	hazards := jev["hazards"].(map[string]any)
+	for _, hazard := range hazardIDs {
+		if _, ok := hazards[hazard]; !ok {
+			t.Errorf("hazards has no %s: %v", hazard, hazards)
+		}
+	}
+	if hazards["stored_data"] != 0.4 {
+		t.Errorf("hazards.stored_data = %v, want 0.4", hazards["stored_data"])
 	}
 }
 
@@ -299,13 +536,14 @@ func TestProjectOverrideChangesOnlyWhatItSets(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(e.project, ".agent-router.toml"), []byte(override), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	e.jev.answer("additive", 1, mediumRisk, 1)
+	e.jev.nouls["existing_behavior"] = 0.5
 	record := e.mustDecide(t, "a part")
-	check(t, record, want{builder: "gpt-6.3-astra", effort: "medium", risk: "medium", reviewers: []string{"claude-opus-5-5"}, fallback: nil, riskFallback: nil})
-	if !strings.HasPrefix(record["routing_file"].(string), "global@v0.1.0+project@") {
+	check(t, "override", record, want{builder: "gpt-6.3-astra", effort: "medium", risk: "medium", reviewers: []string{"claude-opus-5-5"}})
+	if !strings.HasPrefix(record["routing_file"].(string), "global@v0.2.0+project@") {
 		t.Errorf("routing_file = %v, want it to name the project override", record["routing_file"])
 	}
-	criteria := e.jev.request["questions"].(map[string]any)["kind"].(map[string]any)["criteria"].(map[string]any)
+	req, _ := e.jev.lastRequest(t)
+	criteria := req["questions"].(map[string]any)["kind"].(map[string]any)["criteria"].(map[string]any)
 	if !strings.HasPrefix(criteria["additive"].(string), "Adds something new") {
 		t.Errorf("the override dropped the global additive criteria: %q", criteria["additive"])
 	}
@@ -318,6 +556,24 @@ func TestProjectOverrideWithUnknownKeyIsRejected(t *testing.T) {
 	}
 	if _, err := e.decide(t, "a part"); err == nil {
 		t.Fatal("a misspelled key in the override was accepted")
+	}
+}
+
+func TestRoutingFileRejectsBadQuestions(t *testing.T) {
+	for name, edit := range map[string][2]string{
+		"question without the path": {"Does `part.description` describe one piece", "Does the part describe one piece"},
+		"unknown hazard":            {"[questions.hazards.security]", "[questions.hazards.money]\ninstructions = \"Is `part.description` about money?\"\ntrue = \"yes\"\nfalse = \"no\"\n\n[questions.hazards.security]"},
+		"missing false criterion":   {"false = \"Reverting the commit", "untrue = \"Reverting the commit"},
+		"thresholds out of order":   {"no = 0.3", "no = 0.8"},
+	} {
+		e := newEnv(t)
+		e.editRouting(t, edit[0], edit[1])
+		if _, err := e.decide(t, "a part"); err == nil {
+			t.Errorf("%s: the routing file was accepted", name)
+		}
+		if e.jev.requestCount() != 0 {
+			t.Errorf("%s: Jev was asked before the routing file was checked", name)
+		}
 	}
 }
 
@@ -356,5 +612,110 @@ func TestEachDecisionAppendsOneLineToTheProjectLog(t *testing.T) {
 		if strings.Contains(string(data), testKey) {
 			t.Error("the log holds the Jev key")
 		}
+	}
+}
+
+func (inst *env) writeLabels(t *testing.T, lines ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "labels.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func (inst *env) eval(t *testing.T, labels string, extra ...string) (string, error) {
+	t.Helper()
+	args := append([]string{"eval", "--labels", labels, "--routing", inst.routing, "--jev-key-file", inst.keyFile}, extra...)
+	var stdout bytes.Buffer
+	err := run(t.Context(), args, &stdout)
+	return stdout.String(), err
+}
+
+var evalLabels = []string{
+	`{"id":1,"source":"a#1","description":"Add a status endpoint","kind":"additive","risk":"low","reason":"new"}`,
+	`{"id":2,"source":"a#2","description":"Rename the config loader","kind":"refactor","risk":"high","reason":"x"}`,
+	`{"id":3,"source":"a#3","description":"Fix the retry loop","kind":"behavior_one","risk":"medium","reason":"x"}`,
+	`{"id":4,"source":"a#4","description":"Update the README","kind":"none","risk":"low","reason":"docs"}`,
+}
+
+func TestEvalComparesTheRoutingWithTheLabelsAndWritesNoLog(t *testing.T) {
+	e := newEnv(t)
+	out, err := e.eval(t, e.writeLabels(t, evalLabels...))
+	if err != nil {
+		t.Fatalf("route eval: %v", err)
+	}
+	// Jev answers additive and low risk for every row. The tune set is rows
+	// 1, 2 and 4: row 1 is right on both, row 2 is wrong on both and an
+	// under-call, row 4 is wrong on kind.
+	for _, line := range []string{
+		"#1 run 1  kind: want additive, got additive ok  risk: want low, got low ok",
+		"#2 run 1  kind: want refactor, got additive WRONG  risk: want high, got low WRONG",
+		"kind accuracy: 1/3 (33%)",
+		"risk accuracy: 2/3 (67%)",
+		"risk under-calls (label higher than routing): 1\n  #2 run 1: want high, got low | hazards: stored_data 0.05",
+		"fallbacks: no_kind_fits 0, kind_unsure 0, jev_error 0",
+	} {
+		if !strings.Contains(out, line) {
+			t.Errorf("output lacks %q:\n%s", line, out)
+		}
+	}
+	if strings.Contains(out, "#3 run") {
+		t.Errorf("the tune set ran held-out row 3:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(e.stateDir, "agent-router")); !os.IsNotExist(err) {
+		t.Errorf("eval wrote the decision log: %v", err)
+	}
+}
+
+func TestEvalHoldoutRunsOnlyIdsDivisibleByThree(t *testing.T) {
+	e := newEnv(t)
+	out, err := e.eval(t, e.writeLabels(t, evalLabels...), "--set", "holdout", "--runs", "2")
+	if err != nil {
+		t.Fatalf("route eval: %v", err)
+	}
+	if !strings.Contains(out, "#3 run 1") || !strings.Contains(out, "#3 run 2") || strings.Contains(out, "#1 run") {
+		t.Errorf("holdout output:\n%s", out)
+	}
+	if n := e.jev.requestCount(); n != 2 {
+		t.Errorf("Jev got %d requests, want one per row per run, 2", n)
+	}
+}
+
+func TestEvalReverseKindsSendsTheOptionsInReverse(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.eval(t, e.writeLabels(t, evalLabels[0]), "--reverse-kinds"); err != nil {
+		t.Fatalf("route eval: %v", err)
+	}
+	_, raw := e.jev.lastRequest(t)
+	if got := optionOrder(t, raw); !slices.Equal(got, []string{"behavior_many", "behavior_one", "refactor", "additive"}) {
+		t.Errorf("change-kind options sent in order %v", got)
+	}
+}
+
+func TestEvalRejectsABadLabel(t *testing.T) {
+	e := newEnv(t)
+	bad := `{"id":5,"source":"a#5","description":"x","kind":"feature","risk":"low","reason":"x"}`
+	if _, err := e.eval(t, e.writeLabels(t, evalLabels[0], bad)); err == nil {
+		t.Error("a label with an unknown kind was accepted")
+	}
+	if e.jev.requestCount() != 0 {
+		t.Error("Jev was asked before the labels were checked")
+	}
+}
+
+func TestCommittedLabelsHoldTenOfThirtyOut(t *testing.T) {
+	labels, err := readLabels("../../eval/labels.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := 0
+	for _, l := range labels {
+		if heldOut(l.ID) {
+			held++
+		}
+	}
+	if len(labels) != 30 || held != 10 {
+		t.Errorf("%d labels, %d held out; want 30 and 10", len(labels), held)
 	}
 }
