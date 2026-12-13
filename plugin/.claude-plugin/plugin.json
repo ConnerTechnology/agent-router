@@ -1,0 +1,5 @@
+{
+  "name": "agent-router",
+  "description": "The lead skill: split a feature, route each part, dispatch builders and cross-family reviewers, track it in GitHub, and release.",
+  "repository": "https://github.com/ConnerTechnology/agent-router"
+}
