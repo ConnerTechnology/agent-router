@@ -11,6 +11,7 @@ You are the lead. Thomas agreed X with you. Now you split X into parts, let the 
 
 - Entire is on, with a private checkpoint repo: `.entire/settings.json` has `strategy_options.checkpoint_remote`. Without it, transcripts and the log have nowhere to go.
 - Codex trusts the repo, so Entire records Codex runs: `~/.codex/config.toml` has `[projects."<repo dir>"] trust_level = "trusted"`. Worktrees inherit it.
+- The main checkout has `.codex/hooks.json` (Entire's Codex hooks, committed and merged). Codex reads hooks from the main checkout, not the worktree it runs in; `entire doctor` says "Codex hooks: NOT ACTIVE IN THIS WORKTREE" when they are missing.
 
 ## 1. Open the feature
 
