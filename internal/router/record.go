@@ -100,23 +100,25 @@ func AppendRecord(path string, record *Record, now time.Time) error {
 	})
 }
 
-// FindDecision returns the decision with this id from the log, with its
-// outcome lines and run records folded in.
-func FindDecision(path, id string) (Record, error) {
+// FindDecision returns the project's decision with this id from the log, with
+// its outcome lines and run records folded in.
+func FindDecision(path, project, id string) (Record, error) {
 	var found Record
 	err := withLog(path, syscall.LOCK_SH, func(file *os.File) error {
 		var err error
-		found, err = foldDecision(file, path, id)
+		found, err = foldDecision(file, path, project, id)
 		return err
 	})
 	return found, err
 }
 
-// foldDecision reads the decision with this id from the log. Its outcome is
-// the decision line's, then each outcome line for it in order, a later line
-// setting only the fields it has. Its entire_sessions gains the session ids of
-// its run records, in run order, each once.
-func foldDecision(file *os.File, path, id string) (Record, error) {
+// foldDecision reads the decision with this id from the log and refuses it
+// when it belongs to another project: two projects can share a log, since
+// LogPath turns both acme-tools/api and acme/tools-api into one file name.
+// Its outcome is the decision line's, then each outcome line for it in order,
+// a later line setting only the fields it has. Its entire_sessions gains the
+// session ids of its run records, in run order, each once.
+func foldDecision(file *os.File, path, project, id string) (Record, error) {
 	var found *Record
 	var outcomes []OutcomeRecord
 	var sessions []string
@@ -150,6 +152,9 @@ func foldDecision(file *os.File, path, id string) (Record, error) {
 	}
 	if found == nil {
 		return Record{}, fmt.Errorf("no decision %q in %s", id, path)
+	}
+	if found.Project != project {
+		return Record{}, fmt.Errorf("decision %s belongs to project %s, not %s", id, found.Project, project)
 	}
 	for _, outcome := range outcomes {
 		found.Outcome.apply(outcome)
@@ -194,13 +199,13 @@ func (inst *Outcome) apply(line OutcomeRecord) {
 	}
 }
 
-// AppendOutcome appends an outcome line for a decision and returns the
-// decision with it folded in. It refuses an unknown decision id and a negative
-// fix-rounds, and a line that would leave the decision without both
+// AppendOutcome appends an outcome line for the project's decision and returns
+// the decision with it folded in. It refuses an unknown decision id, another
+// project's decision, a negative fix-rounds, and a line that would leave the decision without both
 // checks_passed and fix_rounds, which only a first outcome can do. The log
 // stays locked from the read to the write, so two outcomes for one decision
 // cannot both pass as its first.
-func AppendOutcome(path string, outcome OutcomeRecord, now time.Time) (Record, error) {
+func AppendOutcome(path, project string, outcome OutcomeRecord, now time.Time) (Record, error) {
 	outcome.Record = "outcome"
 	outcome.RecordedAt = now
 	if outcome.FixRounds != nil && *outcome.FixRounds < 0 {
@@ -208,7 +213,7 @@ func AppendOutcome(path string, outcome OutcomeRecord, now time.Time) (Record, e
 	}
 	var folded Record
 	err := withLog(path, syscall.LOCK_EX, func(file *os.File) error {
-		decision, err := foldDecision(file, path, outcome.Decision)
+		decision, err := foldDecision(file, path, project, outcome.Decision)
 		if err != nil {
 			return err
 		}

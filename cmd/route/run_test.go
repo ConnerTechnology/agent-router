@@ -319,6 +319,22 @@ func TestUnknownDecisionIdIsRejected(t *testing.T) {
 	}
 }
 
+func TestAnotherProjectsDecisionIsRejected(t *testing.T) {
+	e := newRunEnv(t)
+	id := e.decision(t, "additive", nil)
+	args := []string{"run", "--dir", collidingProject(t), "--prompt-file", e.prompt, "--routing", e.routing, "--id", id, "--role", "build"}
+	var stdout bytes.Buffer
+	if err := run(t.Context(), args, &stdout); err == nil || !strings.Contains(err.Error(), wrongProject) {
+		t.Errorf("err %v, want %q", err, wrongProject)
+	}
+	if e.argv(t, "claude") != nil {
+		t.Error("claude started for another project's decision")
+	}
+	if runs := e.runRecords(t); len(runs) != 0 {
+		t.Errorf("rejected run logged %d run records", len(runs))
+	}
+}
+
 func TestUsageLimitExitsWithItsOwnCode(t *testing.T) {
 	e := newRunEnv(t)
 	t.Setenv("FAKE_MODE", "usage_limit")

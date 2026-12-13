@@ -83,7 +83,7 @@ func runWorker(ctx context.Context, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	decision, err := router.FindDecision(logPath, *id)
+	decision, err := router.FindDecision(logPath, name, *id)
 	if err != nil {
 		return err
 	}

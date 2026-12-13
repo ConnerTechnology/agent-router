@@ -69,7 +69,7 @@ func recordOutcome(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	decision, err := router.AppendOutcome(logPath, outcome, time.Now().UTC())
+	decision, err := router.AppendOutcome(logPath, name, outcome, time.Now().UTC())
 	if err != nil {
 		return err
 	}

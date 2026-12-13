@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -56,6 +58,21 @@ func (inst *env) outcomeLines(t *testing.T) []map[string]any {
 	}
 	return outcomes
 }
+
+// collidingProject is a repo whose project, ConnerTechnology-star/railroad,
+// shares the env project's log file, ConnerTechnology-star-railroad.jsonl.
+func collidingProject(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "other")
+	for _, args := range [][]string{{"init", "-q", dir}, {"-C", dir, "remote", "add", "origin", "git@github.com:ConnerTechnology-star/railroad.git"}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	return dir
+}
+
+const wrongProject = "belongs to project ConnerTechnology/star-railroad, not ConnerTechnology-star/railroad"
 
 func checkOutcome(t *testing.T, record map[string]any, want map[string]any) {
 	t.Helper()
@@ -155,6 +172,19 @@ func TestOutcomeRejections(t *testing.T) {
 	// After a first outcome, a line with one field is fine.
 	e.mustOutcome(t, "--id", id, "--checks-passed", "true", "--fix-rounds", "0")
 	e.mustOutcome(t, "--id", id, "--rework-after-merge", "true")
+}
+
+func TestOutcomeRefusesAnotherProjectsDecision(t *testing.T) {
+	e := newEnv(t)
+	id := e.mustDecide(t, "a part")["id"].(string)
+	args := []string{"outcome", "--project", collidingProject(t), "--routing", e.routing, "--id", id, "--checks-passed", "true", "--fix-rounds", "0"}
+	var stdout bytes.Buffer
+	if err := run(t.Context(), args, &stdout); err == nil || !strings.Contains(err.Error(), wrongProject) {
+		t.Errorf("err %v, want %q", err, wrongProject)
+	}
+	if outcomes := e.outcomeLines(t); len(outcomes) != 0 {
+		t.Errorf("refused outcome wrote %v", outcomes)
+	}
 }
 
 func TestOutcomeFillsEntireSessionsFromRuns(t *testing.T) {
