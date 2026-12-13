@@ -2,7 +2,7 @@
 
 Status: agreed with Thomas on 2026-12-13, including the six follow-up questions. Building.
 
-Progress (2026-12-13): steps 1 to 4 done. Step 3's check was feature #13 (`route outcome`, `route override`, and a `route run` fix found on the way), built through the lead skill with Opus building and Astra and Neon reviewing; every part's PR merged and closed its sub-issue. Step 4's check: agent-router-entire holds the log on `agent-router/log` and the feature's Entire checkpoints beside it. Step 6: `route` v0.1.0 is released to the public repo ConnerTechnology/route-releases (Thomas chose a public binary over a private build), and nixos-config #24 installs it and the lead skill plugin pinned to v0.1.0; the check waits on the deploy. Step 5 is next.
+Progress (2026-12-13): steps 1 to 4 done. Step 3's check was feature #13 (`route outcome`, `route override`, and a `route run` fix found on the way), built through the lead skill with Opus building and Astra and Neon reviewing; every part's PR merged and closed its sub-issue. Step 4's check: agent-router-entire holds the log on `agent-router/log` and the feature's Entire checkpoints beside it. Step 6: Thomas made this repo public (2026-12-13), after client details were rewritten out of its history. `route` v0.1.0 is released here, and nixos-config #24 and #25 install it and the lead skill plugin pinned to v0.1.0; the check waits on the deploy. Entire checkpoints and the decision log stay in the private ConnerTechnology/agent-router-entire, because transcripts hold whatever the agents saw. Step 5 is next.
 
 ## Why
 
@@ -47,7 +47,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 
 ### Pieces
 
-- This repo, `ConnerTechnology/agent-router`, private, holds:
+- This repo, `ConnerTechnology/agent-router`, public since 2026-12-13, holds:
   - `route`, a Go command. `route decide` takes a part's short description, asks Jev, applies the routing file and its fallback, prints the builder and reviewers, and appends the decision to the log. `route run` starts the decision's builder or one of its reviewers in a worktree (see "Worker runs"). `route eval` checks Jev's answers against the answer key (see "Checking the questions"). `route push` sends the project's decision log to its Entire checkpoint repo (see "Records"). `route outcome` records how a merged part turned out (see "Outcomes"). Other subcommands will compute the outcome eval for the retro.
   - The global routing file, edited by hand.
   - A skill for the lead (`plugin/skills/lead/SKILL.md`): how to split work, call `route`, dispatch each part, send it for review, record the outcome, track progress in GitHub, and release. It ships as the Claude Code plugin `agent-router`, from the marketplace at the repo root (`.claude-plugin/marketplace.json`).
