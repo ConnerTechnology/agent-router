@@ -1,6 +1,6 @@
 # Spec 0001: Agent router
 
-Status: agreed with Thomas on 2026-12-13, ready for review before build. Items under "Open questions" carry a proposed default and are not yet agreed.
+Status: agreed with Thomas on 2026-12-13, including the six follow-up questions. Ready for build.
 
 ## Why
 
@@ -26,7 +26,7 @@ Read on 2026-12-13. The design follows these findings:
 ### Working model
 
 - Thomas talks to the lead. They go back and forth until X is understood. The lead then splits X into parts and routes them with no approval step from Thomas.
-- Thomas can ask "how's it going?" at any time and gets an update.
+- Thomas can ask "how's it going?" at any time and gets an update. Updates are on demand only: nothing is posted on a schedule.
 - Done means developed and released. When all parts are merged, the lead deploys a development build and tells Thomas where to try it. His feedback becomes more work. Production release waits for Thomas to say "ship it." The lead then releases, confirms the release is live, and reports X built. A project with no development environment still asks before production.
 - The team records data as it works. A retro reads it and recommends changes. "No changes needed" is a valid retro outcome.
 - The lead runs on Opus 5.5.
@@ -40,6 +40,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 
 - Two models writing and refining a spec before a part is built.
 - Handing a stuck worker to a stronger model (the LoopRoute pattern, [arXiv 2611.25363](https://arxiv.org/abs/2611.25363)).
+- Targeted shadow runs on close calls, such as parts with change-kind confidence between 0.6 and 0.7. Nobody has measured this, and it would skew the replay matrix unless the eval keeps those runs apart. The first retro decides.
 
 ### Pieces
 
@@ -58,6 +59,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
   - **Risk** (score): low, medium, high. Risk is about the cost of a mistake: regressions, broken compatibility, security, data loss.
 - The state sent to Jev is the part's short description only. No repo text, no spec.
 - Below 0.6 confidence on change kind, the part goes to the fallback model.
+- Below 0.6 confidence on risk, the part counts as high risk. The log marks these parts. A high rate means the risk descriptions need rewording, not a lower bar.
 - Starting table:
 
   | Change kind | Builder |
@@ -70,7 +72,9 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 
   Sol builds refactors because the project's tests grade a refactor well, which makes it the safe place to try another family. Sonnet is the alternative there.
 - Reviewers come from a family other than the builder's. Low risk: none. Medium: one, the strongest model of another family. High: two, one from each other family.
-- Gemini 4 Neon starts as a reviewer and in shadow runs only, until the data shows where it holds up as a builder.
+- Gemini 4 Neon at high effort (`gemini-4-neon-high`) starts as a reviewer and in shadow runs only, until the data shows where it holds up as a builder. agy lists Neon, Carbon and Hydrogen with no descriptions, so Neon is a starting choice, and changing it is one line. The Orchestrator models are not used, because they pick a model internally and would hide what the eval measures.
+- Effort follows risk. Low and medium risk use the model's default (medium). High risk uses high. The fallback is Opus at high. The routing file holds the effort per risk level, and the log records the effort used.
+- The lead may override a route, only with a reason: `route override <id> --builder <model> --reason "<why>"`. The log keeps both the router's pick and the lead's, and the retro compares how each did.
 - When an account hits its usage limit, its work goes to the Claude model for the same change kind, and the log records why.
 - One global routing file lives in this repo. A project can add an override file in its own repo that changes only what differs. The eval reports per project, so an override is added only when the data shows a difference.
 
@@ -78,7 +82,8 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 
 - Per part, the log records: whether the project's checks passed on the builder's diff, the number of fix rounds before the lead accepted it (0, 1, 2 or more), whether it was redone by another model, and later, whether it needed rework after merge.
 - Success: checks pass and zero fix rounds.
-- Shadow runs: on 1 in 5 parts, a second model from another family builds the same part in a separate worktree. Its result is graded and never merged. Shadow runs fill in a replay matrix: which models succeed on which kinds of part.
+- Shadow runs: on 1 in 5 parts, chosen by a fixed rule so the same log always gives the same selection, a second model builds the same part in a separate worktree. Its result is graded and never merged. Shadow runs fill in a replay matrix: which models succeed on which kinds of part.
+- The shadow builder is the model from another family with the fewest shadow results for that change kind, at the same effort as the real builder. If its account is at its usage limit, the next least-tested model runs it. Jev does not pick shadows: the check has to be independent of the router it checks.
 - Every fifth shadow-run part goes into a locked set that tuning never uses.
 - The retro runs monthly. It reports success by change kind and model against two baselines: always Opus, and random routing. It recommends a routing change or none. Thomas approves any change, and the change must hold up on the locked set. Nothing updates itself.
 
@@ -90,7 +95,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
 
 ### Progress in GitHub
 
-- A feature is a parent issue in the project's repo. It holds the agreed description of X, and the lead's end-of-day update is a comment on it. If the project uses milestones, the issue joins one.
+- A feature is a parent issue in the project's repo. It holds the agreed description of X. If the project uses milestones, the issue joins one.
 - Each part is a sub-issue (`gh issue create --parent`). Labels give its change kind and risk. Its body names the builder and reviewers. The part's PR closes it.
 - "How's it going?" is answered from the sub-issues, PRs, CI and the decision log.
 
@@ -128,6 +133,8 @@ One JSON line per part, appended by `route decide` and completed by `route outco
   },
   "routing_file": "global@v0.1.0",
   "builder": "claude-sonnet-5-5",
+  "effort": "medium",
+  "override": null,
   "reviewers": [],
   "fallback": null,
   "shadow": {"builder": "gemini-4-neon-high", "locked": false},
@@ -142,7 +149,7 @@ One JSON line per part, appended by `route decide` and completed by `route outco
 }
 ```
 
-`fallback` names why the builder differs from the table: `low_confidence`, `usage_limit`, or null.
+`fallback` names why the builder differs from the table: `low_confidence`, `usage_limit`, or null. `override` holds the lead's pick and reason when it overrode the route, with `builder` still the router's pick.
 
 ### Routing file
 
@@ -168,11 +175,4 @@ Each step ends in a check on real work.
 
 ## Open questions
 
-Each has a proposed default, not yet agreed.
-
-- Which Gemini model and effort reviews and shadows: Gemini 4 Neon at high effort. agy lists Neon, Carbon and Hydrogen with no descriptions, so their ranking is unknown.
-- Effort level for each builder: the model's default, raised one step for high-risk parts.
-- Low confidence on risk: treat it as high risk, so the part gets more review.
-- Can the lead override a route? Yes, with a reason that the log records, so the retro can compare its picks with the router's.
-- Which shadow builder: Gemini Neon unless Gemini built the part, then the strongest model of the third family.
-- When the end-of-day update is posted when no session is open: at the end of the last session that day.
+None. The six follow-up questions were settled with Thomas on 2026-12-13 and are folded into "Decided" above.
