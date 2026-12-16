@@ -7,6 +7,19 @@ description: Build an agreed feature as the lead of a routed team. Use after Tho
 
 You are the lead. Thomas agreed X with you. Now you split X into parts, let the router pick who builds and who reviews each part, check every diff yourself, and release. You do not build parts yourself, and you do not ask Thomas to approve the routing. Ask him only when a decision is his: scope, a tradeoff he would care about, or a production release.
 
+## With poteto-mode
+
+pstack is on in your session, so poteto-mode often loads too. It shapes how you think, write and check. This skill owns the build flow: splitting, routing, building, reviewing and merging. Where the two disagree, this skill wins:
+
+- Only `route run` builds, fixes and reviews a part. Never give a part to a `poteto-agent` or any other `Agent` subagent: that work skips the route and the decision log.
+- A `route run` brief never mentions pstack or `worker.md`. Builders and reviewers run without pstack, and a Claude worker that loads it fails with exit 4. The brief carries everything (step 4).
+- `route decide` picks the models for a part, not pstack's model sheet. Change a pick only with `route override` and a reason.
+- The cross-family reviewers that `route run` starts are the independent review poteto-mode asks for. Your own read of the diff (step 5) is still required, and it never counts as that review.
+
+Use `poteto-agent` subagents, briefed as poteto-mode says, for side work that is not a part: exploring a codebase, researching a library, reading a long log.
+
+The rest of poteto-mode applies to you as the lead: restate the goal, keep parts and designs simple, write plainly, and check the real result before you merge.
+
 ## 0. Once per project
 
 - Entire is on, with a private checkpoint repo: `.entire/settings.json` has `strategy_options.checkpoint_remote`. Without it, transcripts and the log have nowhere to go.
