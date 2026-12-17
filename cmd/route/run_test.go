@@ -271,7 +271,7 @@ func TestReviewersAreReadOnly(t *testing.T) {
 				Allow []string `json:"allow"`
 			} `json:"permissions"`
 		}
-		want := []string{"command(git diff)", "command(git log)", "command(git show)", "command(git status)"}
+		want := []string{"read_file(*)", "command(git diff)", "command(git log)", "command(git show)", "command(git status)"}
 		if err := json.Unmarshal([]byte(agy[i+1]), &settings); err != nil || !slices.Equal(settings.Permissions.Allow, want) {
 			t.Errorf("agy --settings %s (%v), want permissions.allow %q", agy[i+1], err, want)
 		}

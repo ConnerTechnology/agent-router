@@ -134,9 +134,11 @@ review = ["exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-c"
 # agy: Gemini only reviews in version 1. The model name carries the effort.
 # Plan mode refuses edits; --sandbox restricts its terminal. --add-dir names
 # the worktree as the workspace, as Entire expects. Headless agy denies every
-# command it is not told to allow, so --settings (this session only, never
-# saved) allows the same git reads as a Claude reviewer. A run in which agy
-# still denied an action fails.
+# action it is not told to allow, so --settings (this session only, never
+# saved) allows the same git reads as a Claude reviewer, and read_file(*): agy
+# reads files outside the worktree (its own skills, the main checkout), and a denied read ends the
+# run with no reply. Plan mode still refuses edits. A run in which agy still
+# denied an action fails.
 #
 # agy keeps its sign-in in the keyring unless it sees an SSH session. Headless
 # runs have neither a keyring nor SSH variables, so it is told to use the
@@ -147,7 +149,7 @@ env = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1" }
 usage_limit = "(?i)quota limit|exhausted your quota|RESOURCE_EXHAUSTED|usage limit reached"
 auth_error = "(?i)authentication (failed|required)|please sign in"
 review = ["-p", "{prompt}", "--model", "{model}", "--add-dir", "{dir}", "--mode", "plan", "--sandbox", "--output-format", "json",
-  "--settings", '{"permissions":{"allow":["command(git diff)","command(git log)","command(git show)","command(git status)"]}}']
+  "--settings", '{"permissions":{"allow":["read_file(*)","command(git diff)","command(git log)","command(git show)","command(git status)"]}}']
 
 # The change kinds, in the order Jev sees them. Jev reads each name and criteria.
 [kinds.additive]
