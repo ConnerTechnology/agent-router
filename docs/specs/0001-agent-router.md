@@ -1,5 +1,7 @@
 # Spec 0001: Agent router
 
+ConnerTechnology/nixos-config, named below and in `eval/labels.jsonl`, moved with its history to `nixos/` in ConnerTechnology/cloud and was deleted on 2026-12-19. Its PR numbers survive in cloud's commit messages as `ConnerTechnology/nixos-config#N`.
+
 Status: agreed with Thomas on 2026-12-13, including the six follow-up questions. Building.
 
 Progress (2026-12-16): steps 1 to 4 and 6 done. Step 3's check was feature #13 (`route outcome`, `route override`, and a `route run` fix found on the way), built through the lead skill with Opus building and Astra and Neon reviewing; every part's PR merged and closed its sub-issue. Step 4's check: agent-router-entire holds the log on `agent-router/log` and the feature's Entire checkpoints beside it. Step 6: Thomas made this repo public (2026-12-13), after client details were rewritten out of its history. `route` v0.1.0 is released here, and nixos-config #24 and #25 install it and the lead skill plugin pinned to v0.1.0. Deployed and checked 2026-12-16: from a fresh shell in ctdev, `route` is the nix build and a new Claude session lists `agent-router:lead`. v0.1.1 (2026-12-16) adds the lead skill's "With poteto-mode" section: pstack stays on in the lead's session, only `route run` builds and reviews parts, and `poteto-agent` subagents do side work only. v0.1.2 (2026-12-17) lets agy reviewers read files (`read_file(*)`): a read outside the worktree, such as agy's own skill files, had ended Gemini reviews with no reply. nixos-config #31 installs it. Entire checkpoints and the decision log stay in the private ConnerTechnology/agent-router-entire, because transcripts hold whatever the agents saw. Step 5 is next.
@@ -52,7 +54,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
   - The global routing file, edited by hand.
   - A skill for the lead (`plugin/skills/lead/SKILL.md`): how to split work, call `route`, dispatch each part, send it for review, record the outcome, track progress in GitHub, and release. It ships as the Claude Code plugin `agent-router`, from the marketplace at the repo root (`.claude-plugin/marketplace.json`).
   - A retro skill: runs the eval, reads Entire transcripts of failed parts, and recommends a change to the routing file or none.
-- nixos-config installs `route` and both skills on ct-conner-technology-dev, pinned to a release, like the other tools.
+- The NixOS config, `nixos/` in ConnerTechnology/cloud, installs `route` and both skills on ct-conner-technology-dev, pinned to a release, like the other tools.
 - pstack is not changed. It is a third-party plugin, and this sits beside it.
 - pstack is for Thomas and the lead only. Routed workers (builders, reviewers and shadow builders) run without it, so pstack does not shape the work between the lead and the routed agents (Thomas, 2026-12-13). pstack is not installed in Codex or agy, which are used only as routed workers (removed 2026-12-13; a headless run of each then listed no pstack skills). Claude keeps pstack for the lead, so each Claude worker run turns it off. pstack's skills and agents must be hidden as well as its session-start instruction, because a skill like typescript-best-practices triggers on its own.
 - How a Claude worker runs without pstack (tested 2026-12-13, Claude Code 2.1.346). Today a managed settings file in nixos-config turns pstack on for every session, and managed settings win over everything else: no flag, environment variable or `--settings` value turns a plugin off for one session (Claude Code docs: settings, plugins/loading, plugins/org). `--safe-mode`, `--bare` and `--restricted` hide it but also drop the project's hooks, CLAUDE.md or the claude.ai login. So the fix is in nixos-config: managed settings stop turning plugins on, and Thomas's user settings turn them on instead (nixos-config #23, merged 2026-12-13; `~/.claude/settings.json` on the VM changed the same day). A worker run then passes `--settings` turning off pstack, the codex plugin and the `agent-router` plugin, which wins over user settings, and `PSTACK_SESSION_HOOK=off`. The codex plugin is off because it would let a Claude worker hand its work to Codex outside the routing; the lead plugin is for the lead only. Tested with copies of both files mounted in place: the lead's session listed pstack's 45 skills, 4 agents and its session-start hook; the worker's listed none of them, and the project's own hook still ran. Until that change is deployed, `route run` stops any Claude worker whose session loads one of these plugins, before the model does any work.
@@ -129,7 +131,7 @@ Deferred to version 2, until version 1's data shows whether they pay off:
   - It never forces. It fetches the branch and compares its file with the local log. If they are the same, it does nothing. If the remote copy is the start of the local log, it pushes a fast-forward. Anything else means another machine pushed or the local log was rewritten. It then pushes nothing and says how to compare the two. This machine's log is the source of truth, so a person decides.
   - It touches no other ref. Its working copy is a bare repo under the state dir (`agent-router/push/<project>.git`), never in the project. Losing it costs one fetch.
   - A project with no checkpoint remote, or a provider other than github, is an error.
-- The Jev API key is stored with sops-nix in nixos-config, as its PLAN.md step S4 describes. It is decrypted at boot into a file only `thomas` can read.
+- The Jev API key is stored with sops-nix in the cloud repo's `nixos/`, as its `nixos/PLAN.md` step S4 describes. It is decrypted at boot into a file only `thomas` can read.
 
 ### Progress in GitHub
 
@@ -250,7 +252,7 @@ Each step ends in a check on real work.
 3. `route run`, then the lead skill dispatching to all three families, on one small real feature, with GitHub issues. Claude workers need the nixos-config pstack change (see "Pieces") before this check, and agy must be signed in. Check: each part's PR merges and closes its sub-issue.
 4. `route outcome`, Entire across the three agents, and the log push. Check: one feature's log and transcripts land in its private checkpoint repo.
 5. Shadow runs, `route eval` and the retro skill. Check: the retro produces a report and a recommendation from the data so far.
-6. Package everything in nixos-config, pinned to a release.
+6. Package everything in the cloud repo's `nixos/`, pinned to a release.
 
 ## Open questions
 
